@@ -1,4 +1,5 @@
-const API_URL = '/api/agents/movie-librarian-1/library-import/jobs'
+const LIBRARY_IMPORT_URL = '/api/agents/movie-librarian-1/library-import'
+const API_URL = `${LIBRARY_IMPORT_URL}/jobs`
 const MEDIA_SYNC_URL = '/api/agents/movie-librarian-1/media-sync'
 
 export interface MediaSyncSettings {
@@ -35,10 +36,29 @@ export async function saveMediaSyncSettings(settings: MediaSyncSettings): Promis
   return response.json()
 }
 
-export async function runMediaSync(): Promise<{ matched: number; pending: string[]; errors: Record<string, string> }> {
-  const response = await fetch(MEDIA_SYNC_URL, { method: 'POST' })
+interface MediaSyncJob {
+  job_id: string
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
+  logs: Array<{ sequence: number; message: string }>
+  result: { matched: number; pending: string[]; errors: Record<string, string> } | null
+  error: string | null
+}
+
+export async function runMediaSync(onLogs: (logs: string[]) => void) {
+  const response = await fetch(`${MEDIA_SYNC_URL}/jobs`, { method: 'POST' })
   if (!response.ok) throw await readError(response, 'Не удалось синхронизировать медиатеку')
-  return response.json()
+  let job: MediaSyncJob = await response.json()
+  while (true) {
+    onLogs(job.logs.map((log) => log.message))
+    if (job.status === 'completed' && job.result) return job.result
+    if (job.status !== 'pending' && job.status !== 'running') {
+      throw new Error(job.error || 'Синхронизация не завершилась')
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 600))
+    const update = await fetch(`${MEDIA_SYNC_URL}/jobs/${job.job_id}`, { cache: 'no-store' })
+    if (!update.ok) throw await readError(update, 'Не удалось получить ход синхронизации')
+    job = await update.json()
+  }
 }
 
 export interface LibraryImportLog {
@@ -90,7 +110,7 @@ export async function startLibraryImport(text: string): Promise<LibraryImportJob
 export async function startCandidateLibraryImport(
   tmdbIds: number[],
 ): Promise<LibraryImportJob> {
-  const response = await fetch(`${API_URL}/candidates/jobs`, {
+  const response = await fetch(`${LIBRARY_IMPORT_URL}/candidates/jobs`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ tmdbIds }),

@@ -1,25 +1,19 @@
 
 import { useEffect, useRef, useState } from 'react'
 import './App.css'
+import { ExternalAPIDialog, TelegramDialog } from './components/ConnectionSettings'
 import { RecommendationResults } from './components/RecommendationResults'
 import {
   loadDownloadRequests,
-  loadAPICredentials,
-  findTelegramChats,
   loadGenres,
   loadTasteTags,
-  loadTelegramSettings,
   loadMovies,
   requestMoviesByTmdb,
   saveUserData,
-  saveTelegramSettings,
-  saveAPICredentials,
-  testTelegramSettings,
   type LibraryFilter,
   type LibrarySort,
   type MovieView,
   type TasteTagDefinition,
-  type TelegramChat,
 } from './data/movieApi'
 import type {
   AvailabilityStatus,
@@ -118,21 +112,12 @@ function CineLibraryHero() {
 
 function App() {
   const [isMenuOpen, setIsMenuOpen] = useState(false)
-  const [isTelegramSettingsOpen, setIsTelegramSettingsOpen] = useState(false)
-  const [isAPICredentialsOpen, setIsAPICredentialsOpen] = useState(false)
-  const [replicateConfigured, setReplicateConfigured] = useState(false)
-  const [tmdbConfigured, setTmdbConfigured] = useState(false)
-  const [replicateApiToken, setReplicateApiToken] = useState('')
-  const [tmdbReadAccessToken, setTmdbReadAccessToken] = useState('')
-  const [apiCredentialsStatus, setApiCredentialsStatus] = useState('')
-  const [isSavingAPICredentials, setIsSavingAPICredentials] = useState(false)
-  const [telegramConfigured, setTelegramConfigured] = useState(false)
-  const [telegramBotToken, setTelegramBotToken] = useState('')
-  const [telegramChatId, setTelegramChatId] = useState('')
-  const [telegramSettingsStatus, setTelegramSettingsStatus] = useState('')
-  const [isSavingTelegramSettings, setIsSavingTelegramSettings] = useState(false)
-  const [telegramChats, setTelegramChats] = useState<TelegramChat[]>([])
-  const [isFindingTelegramChats, setIsFindingTelegramChats] = useState(false)
+  const [connectionDialog, setConnectionDialog] = useState<'telegram' | 'api' | null>(null)
+  const menuToggle = useRef<HTMLButtonElement>(null)
+  const settingsSidebar = useRef<HTMLElement>(null)
+  useEffect(() => {
+    if (isMenuOpen) settingsSidebar.current?.querySelector('button')?.focus()
+  }, [isMenuOpen])
   const [movies, setMovies] = useState<MovieView[]>([])
   const [knownMovies, setKnownMovies] = useState<MovieView[]>([])
   const [search, setSearch] = useState('')
@@ -222,6 +207,14 @@ function App() {
   const [mediaSettingsMessage, setMediaSettingsMessage] = useState('')
   const [isMediaSyncing, setIsMediaSyncing] = useState(false)
   const [mediaSyncMessage, setMediaSyncMessage] = useState('')
+  const [mediaSyncLogs, setMediaSyncLogs] = useState<string[]>([])
+  const mediaSyncProgress = Number(mediaSyncLogs.findLast((line) => /^\[\d+(?:\.\d+)?%\]/.test(line))?.match(/^\[(\d+(?:\.\d+)?)%\]/)?.[1] ?? 0)
+  const mediaSyncLogList = useRef<HTMLOListElement>(null)
+  const followMediaSyncLogs = useRef(true)
+  useEffect(() => {
+    const list = mediaSyncLogList.current
+    if (list && followMediaSyncLogs.current) list.scrollTop = list.scrollHeight
+  }, [mediaSyncLogs])
   const [mediaPending, setMediaPending] = useState<string[]>([])
   const movieCloseButtonRef = useRef<HTMLButtonElement>(null)
   const movieTriggerRef = useRef<HTMLElement | null>(null)
@@ -231,6 +224,8 @@ function App() {
 
   const openMediaSettings = async () => {
     setIsMediaSettingsOpen(true)
+    setMediaRoot('')
+    setMediaExclusions([])
     setMediaSettingsMessage('')
     setIsMediaSettingsBusy(true)
     try {
@@ -280,9 +275,11 @@ function App() {
   const syncMedia = async () => {
     setIsMediaSyncing(true)
     setMediaSyncMessage('Проверяем папку медиатеки…')
+    setMediaSyncLogs([])
+    followMediaSyncLogs.current = true
     setMediaPending([])
     try {
-      const result = await runMediaSync()
+      const result = await runMediaSync(setMediaSyncLogs)
       if (Object.keys(result.errors).length) {
         setMediaSyncMessage(`Не удалось проверить папки: ${Object.keys(result.errors).join(', ')}.`)
       } else {
@@ -623,7 +620,10 @@ function App() {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (enlargedImage) {
+        if (isMenuOpen) {
+          setIsMenuOpen(false)
+          menuToggle.current?.focus()
+        } else if (enlargedImage) {
           setEnlargedImage(null)
         } else if (selectedPerson) {
           closePerson()
@@ -654,6 +654,7 @@ function App() {
     enlargedImage,
     isRecommendationOpen,
     isLibraryImportOpen,
+    isMenuOpen,
   ])
 
   const director = selectedMovie?.director ?? null
@@ -832,14 +833,14 @@ function App() {
     }
   }
 
-  const submitSelectedImportCandidates = async () => {
-    if (selectedImportCandidateIds.size === 0 || isLibraryImportRunning) return
+  const submitSelectedImportCandidates = async (ids = [...selectedImportCandidateIds]) => {
+    if (ids.length === 0 || isLibraryImportRunning) return
     setLibraryImportError('')
     setIsLibraryImportRunning(true)
     setIsStoppingLibraryImport(false)
     try {
-      const job = await startCandidateLibraryImport(Array.from(selectedImportCandidateIds))
-      setActiveCandidateImportIds(new Set(selectedImportCandidateIds))
+      const job = await startCandidateLibraryImport(ids)
+      setActiveCandidateImportIds(new Set(ids))
       setLibraryImportJobId(job.jobId)
       setLibraryImportLogs(job.logs)
       setSelectedImportCandidateIds(new Set())
@@ -983,112 +984,14 @@ function App() {
     })
   }
 
-  const openTelegramSettings = async () => {
-    setIsTelegramSettingsOpen(true)
+  function openConnectionDialog(kind: 'telegram' | 'api') {
     setIsMenuOpen(false)
-    setTelegramSettingsStatus('')
-    setTelegramChats([])
-    try {
-      const settings = await loadTelegramSettings()
-      setTelegramConfigured(settings.configured)
-      setTelegramChatId(settings.chatId ?? '')
-    } catch (settingsError) {
-      setTelegramSettingsStatus(
-        settingsError instanceof Error ? settingsError.message : 'Не удалось загрузить настройки',
-      )
-    }
+    setConnectionDialog(kind)
   }
 
-  const submitTelegramSettings = async () => {
-    setIsSavingTelegramSettings(true)
-    setTelegramSettingsStatus('')
-    try {
-      const settings = await saveTelegramSettings({
-        ...(telegramBotToken.trim() ? { botToken: telegramBotToken.trim() } : {}),
-        chatId: telegramChatId.trim(),
-      })
-      setTelegramConfigured(settings.configured)
-      setTelegramBotToken('')
-      setTelegramSettingsStatus('Настройки сохранены.')
-    } catch (settingsError) {
-      setTelegramSettingsStatus(
-        settingsError instanceof Error ? settingsError.message : 'Не удалось сохранить настройки',
-      )
-    } finally {
-      setIsSavingTelegramSettings(false)
-    }
-  }
-
-  const sendTelegramTest = async () => {
-    setIsSavingTelegramSettings(true)
-    setTelegramSettingsStatus('')
-    try {
-      await testTelegramSettings()
-      setTelegramSettingsStatus('Тестовое сообщение отправлено.')
-    } catch (settingsError) {
-      setTelegramSettingsStatus(
-        settingsError instanceof Error ? settingsError.message : 'Тест не выполнен',
-      )
-    } finally {
-      setIsSavingTelegramSettings(false)
-    }
-  }
-
-  const findPersonalTelegramChats = async () => {
-    setIsFindingTelegramChats(true)
-    setTelegramSettingsStatus('')
-    try {
-      const chats = await findTelegramChats(telegramBotToken.trim() || undefined)
-      setTelegramChats(chats)
-      setTelegramSettingsStatus(
-        chats.length > 0
-          ? 'Выберите чат, куда CineLibrary будет отправлять запросы.'
-          : 'Личные чаты не найдены. Откройте своего бота в Telegram и отправьте ему /start.',
-      )
-    } catch (settingsError) {
-      setTelegramSettingsStatus(
-        settingsError instanceof Error ? settingsError.message : 'Не удалось найти чат',
-      )
-    } finally {
-      setIsFindingTelegramChats(false)
-    }
-  }
-
-  const openAPICredentials = async () => {
-    setIsAPICredentialsOpen(true)
-    setIsMenuOpen(false)
-    setApiCredentialsStatus('')
-    try {
-      const settings = await loadAPICredentials()
-      setReplicateConfigured(settings.replicateConfigured)
-      setTmdbConfigured(settings.tmdbConfigured)
-    } catch (settingsError) {
-      setApiCredentialsStatus(
-        settingsError instanceof Error ? settingsError.message : 'Не удалось загрузить API-ключи',
-      )
-    }
-  }
-
-  const submitAPICredentials = async () => {
-    setIsSavingAPICredentials(true)
-    setApiCredentialsStatus('')
-    try {
-      const settings = await saveAPICredentials({
-        ...(replicateApiToken.trim() ? { replicateApiToken: replicateApiToken.trim() } : {}),
-        ...(tmdbReadAccessToken.trim() ? { tmdbReadAccessToken: tmdbReadAccessToken.trim() } : {}),
-      })
-      setReplicateConfigured(settings.replicateConfigured)
-      setTmdbConfigured(settings.tmdbConfigured)
-      setReplicateApiToken('')
-      setTmdbReadAccessToken('')
-      setApiCredentialsStatus('API-ключи сохранены и уже используются backend.')
-    } catch (settingsError) {
-      setApiCredentialsStatus(
-        settingsError instanceof Error ? settingsError.message : 'Не удалось сохранить API-ключи',
-      )
-    } finally {
-      setIsSavingAPICredentials(false)
-    }
+  function closeConnectionDialog() {
+    setConnectionDialog(null)
+    requestAnimationFrame(() => menuToggle.current?.focus())
   }
 
   return (
@@ -1096,35 +999,31 @@ function App() {
       {isMenuOpen && (
         <div
           className="menu-overlay"
-          onClick={() => setIsMenuOpen(false)}
+          onClick={() => { setIsMenuOpen(false); menuToggle.current?.focus() }}
         />
       )}
 
-      <aside className={`sidebar ${isMenuOpen ? 'sidebar-open' : ''}`}>
+      <aside ref={settingsSidebar} id="settings-sidebar" inert={!isMenuOpen} className={`sidebar ${isMenuOpen ? 'sidebar-open' : ''}`}>
         <div className="brand">
           <div className="brand-icon">C</div>
           <span>CineLibrary</span>
         </div>
 
-        <div className="sidebar-label">НАСТРОЙКИ</div>
-        <button className="nav-item chatbot-settings-link" onClick={openTelegramSettings}>
-          <span className="nav-icon">↗</span>
-          <span>
-            <strong>Telegram-бот</strong>
-            <small>Открыть настройки</small>
-          </span>
-        </button>
-        <button className="nav-item chatbot-settings-link" onClick={openAPICredentials}>
-          <span className="nav-icon">⌁</span>
-          <span>
-            <strong>API-ключи</strong>
-            <small>Replicate и TMDB</small>
-          </span>
-        </button>
-        <button type="button" className="nav-item chatbot-settings-link" aria-haspopup="dialog"
-          onClick={() => { setIsMenuOpen(false); void openMediaSettings() }}>
-          <span><strong>Медиатека</strong><small>Папка и исключения</small></span>
-        </button>
+        <nav aria-label="Настройки" className="settings-navigation">
+          <div className="sidebar-label">Настройки</div>
+          {([
+            ['telegram', 'Telegram-бот', 'Бот и уведомления', 'M21 3 3 10l7 3 3 7 8-17ZM10 13l6-6'],
+            ['api', 'Внешние API', 'Replicate и TMDB', 'M15 3a6 6 0 0 0-5.6 8.2L3 17.6V21h3.4l1.5-1.5v-2h2v-2l2.1-2.1A6 6 0 1 0 15 3Zm2 4h.01'],
+          ] as const).map(([kind, title, description, icon]) => (
+            <button key={kind} type="button" className="nav-item settings-link" aria-haspopup="dialog"
+              aria-expanded={connectionDialog === kind}
+              onClick={() => openConnectionDialog(kind)}>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d={icon} /></svg>
+              <span><strong>{title}</strong><small>{description}</small></span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+            </button>
+          ))}
+        </nav>
       </aside>
 
       {isMediaSettingsOpen && (
@@ -1133,7 +1032,7 @@ function App() {
           <section className="settings-modal" onClick={(event) => event.stopPropagation()}>
             <button type="button" className="movie-modal-close" aria-label="Закрыть настройки медиатеки"
               onClick={() => setIsMediaSettingsOpen(false)}>×</button>
-            <h2 id="media-settings-title">Настройки медиатеки</h2>
+            <h2 id="media-settings-title">Синхронизация медиатеки</h2>
             <div className="media-sync-settings">
               <p>{mediaRoot || 'Папка медиатеки не подключена'}</p>
               <button type="button" className="library-import-button" disabled={isMediaSettingsBusy} onClick={() => openMediaPicker('root')}>
@@ -1153,6 +1052,8 @@ function App() {
                 </>
               )}
               <span role="status">{mediaSettingsMessage}</span>
+              <button type="button" className="library-import-button" disabled={!mediaRoot || isMediaSettingsBusy || isMediaSyncing}
+                onClick={() => { setIsMediaSettingsOpen(false); void syncMedia() }}>Запустить синхронизацию</button>
             </div>
           </section>
         </div>
@@ -1200,7 +1101,8 @@ function App() {
       <main className="main-content">
         <header className="topbar">
           <button
-            className="menu-toggle"
+            ref={menuToggle} className="menu-toggle"
+            aria-expanded={isMenuOpen} aria-controls="settings-sidebar"
             onClick={() => setIsMenuOpen(!isMenuOpen)}
             aria-label="Открыть меню"
           >
@@ -1226,7 +1128,7 @@ function App() {
             >
               Добавить просмотренные фильмы
             </button>
-            <button type="button" className="library-import-button" disabled={isMediaSyncing} onClick={() => void syncMedia()}>
+            <button type="button" className="library-import-button" disabled={isMediaSyncing} onClick={() => void openMediaSettings()}>
               {isMediaSyncing ? 'Синхронизация…' : 'Синхронизация медиатеки'}
             </button>
             <button
@@ -1247,6 +1149,24 @@ function App() {
             </button>
           </div>
           {mediaSyncMessage && <p className="media-sync-message" role="status">{mediaSyncMessage}</p>}
+          {(isMediaSyncing || mediaSyncLogs.length > 0) && (
+            <section className="media-sync-message" aria-label="Ход синхронизации">
+              <label htmlFor="media-sync-progress">Ход синхронизации: {isMediaSyncing && mediaSyncProgress === 0 ? 'обход папок' : `${mediaSyncProgress.toLocaleString('ru-RU')}%`}</label>
+              <progress id="media-sync-progress" max={100} value={isMediaSyncing && mediaSyncProgress === 0 ? undefined : mediaSyncProgress} style={{ width: '100%' }} />
+              {isMediaSyncing && mediaSyncLogs.length > 0 && (
+                <p>{mediaSyncLogs.at(-1)?.replace(/^\[\d+(?:\.\d+)?%\]\s*/, '')}</p>
+              )}
+              <details open>
+                <summary>Журнал выполнения</summary>
+                <ol ref={mediaSyncLogList} style={{ maxHeight: '16rem', overflowY: 'auto' }} onScroll={(event) => {
+                  const list = event.currentTarget
+                  followMediaSyncLogs.current = list.scrollHeight - list.scrollTop - list.clientHeight < 12
+                }}>
+                  {mediaSyncLogs.map((line, index) => <li key={index}>{line}</li>)}
+                </ol>
+              </details>
+            </section>
+          )}
           {mediaPending.length > 0 && (
             <details className="media-sync-message">
               <summary>Требуют проверки: {mediaPending.length}</summary>
@@ -1511,7 +1431,7 @@ function App() {
             {!isLibraryImportRunning && selectedImportCandidateIds.size > 0 && (
               <div className="library-import-batch-action">
                 <span>Выбрано вариантов: {selectedImportCandidateIds.size}</span>
-                <button type="button" onClick={submitSelectedImportCandidates}>
+                <button type="button" onClick={() => void submitSelectedImportCandidates()}>
                   Добавить выбранные в каталог
                 </button>
               </div>
@@ -2046,12 +1966,12 @@ function App() {
                 )}
 
                 <div className="movie-modal-statuses">
-                  <div
+                  {selectedMovie.id > 0 && <div
                     className={`movie-modal-status status-${selectedMovie.availability}`}
                   >
                     <span className="availability-dot" />
                     {availabilityLabels[selectedMovie.availability]}
-                  </div>
+                  </div>}
 
                   {selectedMovie.watched && (
                     <span className="modal-flag watched-flag">
@@ -2636,156 +2556,8 @@ function App() {
         </div>
       )}
 
-      {isTelegramSettingsOpen && (
-        <div
-          className="settings-overlay"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="telegram-settings-title"
-          onClick={() => setIsTelegramSettingsOpen(false)}
-        >
-          <section className="settings-modal" onClick={(event) => event.stopPropagation()}>
-            <button
-              type="button"
-              className="movie-modal-close"
-              onClick={() => setIsTelegramSettingsOpen(false)}
-              aria-label="Закрыть настройки"
-            >
-              ×
-            </button>
-            <span className="eyebrow">ЛИЧНЫЙ TELEGRAM-БОТ</span>
-            <h2 id="telegram-settings-title">Настройка Telegram-бота</h2>
-            <p>
-              Запросы на загрузку будут приходить в ваш личный чат с вашим ботом.
-            </p>
-            <ol className="telegram-setup-help">
-              <li>Создайте собственного бота через BotFather и скопируйте Bot Token.</li>
-              <li>Откройте этого бота в Telegram и отправьте ему команду <code>/start</code>.</li>
-              <li>Нажмите «Найти личный чат», выберите найденный чат и сохраните настройки.</li>
-            </ol>
-            <label>
-              <span>Bot Token — токен, полученный от BotFather</span>
-              <input
-                type="password"
-                value={telegramBotToken}
-                placeholder={telegramConfigured ? 'Оставьте пустым, чтобы не менять' : 'Токен от BotFather'}
-                onChange={(event) => setTelegramBotToken(event.target.value)}
-                autoComplete="off"
-              />
-            </label>
-            <button
-              type="button"
-              className="telegram-find-chat"
-              disabled={isFindingTelegramChats || (!telegramBotToken.trim() && !telegramConfigured)}
-              onClick={findPersonalTelegramChats}
-            >
-              {isFindingTelegramChats ? 'Ищем чат…' : 'Найти личный чат'}
-            </button>
-            {telegramChats.length > 0 && (
-              <div className="telegram-chat-options">
-                {telegramChats.map((chat) => (
-                  <button
-                    type="button"
-                    className={telegramChatId === chat.chatId ? 'is-selected' : ''}
-                    key={chat.chatId}
-                    onClick={() => setTelegramChatId(chat.chatId)}
-                  >
-                    <strong>{chat.label}</strong>
-                    <small>Chat ID: {chat.chatId}</small>
-                  </button>
-                ))}
-              </div>
-            )}
-            <label>
-              <span>Chat ID — числовой идентификатор вашего личного чата</span>
-              <input
-                type="text"
-                value={telegramChatId}
-                onChange={(event) => setTelegramChatId(event.target.value)}
-              />
-            </label>
-            {telegramSettingsStatus && <p className="settings-status">{telegramSettingsStatus}</p>}
-            <div className="settings-actions">
-              <button
-                type="button"
-                onClick={sendTelegramTest}
-                disabled={!telegramConfigured || isSavingTelegramSettings}
-              >
-                Проверить
-              </button>
-              <button
-                type="button"
-                className="settings-save"
-                onClick={submitTelegramSettings}
-                disabled={!telegramChatId.trim() || isSavingTelegramSettings}
-              >
-                {isSavingTelegramSettings ? 'Сохраняем…' : 'Сохранить'}
-              </button>
-            </div>
-          </section>
-        </div>
-      )}
-
-      {isAPICredentialsOpen && (
-        <div
-          className="settings-overlay"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="api-credentials-title"
-          onClick={() => setIsAPICredentialsOpen(false)}
-        >
-          <section className="settings-modal" onClick={(event) => event.stopPropagation()}>
-            <button
-              type="button"
-              className="movie-modal-close"
-              onClick={() => setIsAPICredentialsOpen(false)}
-              aria-label="Закрыть настройки API"
-            >
-              ×
-            </button>
-            <span className="eyebrow">ИНТЕГРАЦИИ</span>
-            <h2 id="api-credentials-title">API-ключи</h2>
-            <p>
-              Ключи сохраняются локально и автоматически подключаются при каждом запуске backend.
-            </p>
-            <label>
-              <span>Replicate API Token — доступ к Google Gemini 3 Flash</span>
-              <input
-                type="password"
-                value={replicateApiToken}
-                placeholder={replicateConfigured ? 'Настроен — оставьте пустым, чтобы не менять' : 'r8_…'}
-                onChange={(event) => setReplicateApiToken(event.target.value)}
-                autoComplete="off"
-              />
-            </label>
-            <label>
-              <span>TMDB Read Access Token — данные о фильмах и людях</span>
-              <input
-                type="password"
-                value={tmdbReadAccessToken}
-                placeholder={tmdbConfigured ? 'Настроен — оставьте пустым, чтобы не менять' : 'Токен TMDB API Read Access'}
-                onChange={(event) => setTmdbReadAccessToken(event.target.value)}
-                autoComplete="off"
-              />
-            </label>
-            {apiCredentialsStatus && <p className="settings-status">{apiCredentialsStatus}</p>}
-            <div className="settings-actions">
-              <button
-                type="button"
-                className="settings-save"
-                onClick={submitAPICredentials}
-                disabled={
-                  isSavingAPICredentials
-                  || (!replicateApiToken.trim() && !replicateConfigured)
-                  || (!tmdbReadAccessToken.trim() && !tmdbConfigured)
-                }
-              >
-                {isSavingAPICredentials ? 'Сохраняем…' : 'Сохранить ключи'}
-              </button>
-            </div>
-          </section>
-        </div>
-      )}
+      {connectionDialog === 'telegram' && <TelegramDialog onClose={closeConnectionDialog} />}
+      {connectionDialog === 'api' && <ExternalAPIDialog onClose={closeConnectionDialog} />}
 
       {enlargedImage && (
         <div

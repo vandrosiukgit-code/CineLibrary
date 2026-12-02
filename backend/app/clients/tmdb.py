@@ -57,6 +57,9 @@ class TMDBClient:
             timeout=float(os.getenv("TMDB_TIMEOUT_SECONDS", "30")),
         )
 
+    def check_access(self) -> bool:
+        return self._get("/authentication", {}).get("success") is True
+
     def search_movie(self, query: str, year: int | None = None) -> list[dict[str, Any]]:
         parameters: dict[str, Any] = {
             "query": query,

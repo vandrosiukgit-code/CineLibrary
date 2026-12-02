@@ -70,6 +70,9 @@ class ReplicateGeminiClient:
         )
         return self._parse_action(output)
 
+    def check_access(self) -> bool:
+        return bool(self._request("GET", f"{self.base_url}/account").get("username"))
+
     def generate_json(
         self,
         system_instruction: str,

@@ -48,6 +48,7 @@ class LibraryImportService:
         cancelled: Callable[[], bool],
         *,
         mark_existing_watched: bool = True,
+        on_item: Callable[[int, int], None] | None = None,
     ) -> dict:
         if self.librarian is None:
             raise RuntimeError("Movie Librarian is required for text import")
@@ -56,6 +57,8 @@ class LibraryImportService:
         for index, movie_input in enumerate(movie_inputs, start=1):
             if cancelled():
                 raise OperationCancelled()
+            if on_item:
+                on_item(index, total)
             progress(f"Определяем фильм {index} из {total}: {movie_input}")
             result = self.librarian.research_movies([movie_input])[0]
             if result.status == "draft_ready" and result.movie is not None:

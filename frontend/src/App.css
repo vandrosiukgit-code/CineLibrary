@@ -102,31 +102,36 @@
   margin-top: 34px;
 }
 
-.chatbot-settings-link {
-  min-height: 64px;
-  border: 1px solid rgba(198, 155, 96, 0.28);
-  background: rgba(198, 155, 96, 0.08);
-  color: var(--text-primary);
-}
-
-.chatbot-settings-link:hover {
-  border-color: var(--accent);
-}
-
-.chatbot-settings-link > span:last-child {
+.settings-navigation {
   display: grid;
-  gap: 3px;
+  gap: 6px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
 }
 
-.chatbot-settings-link strong {
-  color: var(--accent);
-  font-size: 16px;
+.settings-navigation .sidebar-label {
+  margin-bottom: 4px;
+  text-transform: uppercase;
 }
 
-.chatbot-settings-link small {
-  color: var(--text-secondary);
-  font-size: 13px;
+.settings-navigation .settings-link {
+  min-height: 62px;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) 14px;
+  gap: 10px;
+  padding: 8px 12px;
+  color: var(--text-primary);
+  transition: background-color 150ms, color 150ms;
 }
+
+.settings-link span { display: grid; gap: 3px; }
+.settings-link strong { font-size: 16px; }
+.settings-link small { color: #a6aab6; font-size: 14px; }
+.settings-link svg { width: 100%; fill: none; stroke: #adb2bf; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.settings-link[aria-expanded="true"] { box-shadow: inset 3px 0 var(--accent); background: #2d2824; }
+.settings-link[aria-expanded="true"] strong { color: var(--accent); }
+.settings-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.app-shell > .sidebar .brand { margin-bottom: 20px; }
 
 .sidebar-bottom {
   margin-top: auto;
@@ -3171,7 +3176,7 @@
 
   .menu-toggle {
     position: relative;
-    z-index: 1001;
+    z-index: auto;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -3689,72 +3694,6 @@
   color: var(--text-secondary);
   font-size: 17px;
   line-height: 1.55;
-}
-
-.telegram-setup-help {
-  margin: -8px 0 24px;
-  padding-left: 22px;
-  color: var(--text-secondary);
-  font-size: 15px;
-  line-height: 1.6;
-}
-
-.telegram-setup-help code {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: #20232c;
-  color: #e9ad66;
-  font-family: Consolas, monospace;
-}
-
-.telegram-find-chat {
-  min-height: 44px;
-  margin-top: 16px;
-  padding: 8px 14px;
-  border: 1px solid #8a6b46;
-  border-radius: 8px;
-  background: rgba(201, 140, 77, 0.1);
-  color: #e9ad66;
-  font-size: 16px;
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.telegram-find-chat:disabled {
-  cursor: not-allowed;
-  opacity: 0.5;
-}
-
-.telegram-chat-options {
-  display: grid;
-  gap: 8px;
-  margin-top: 12px;
-}
-
-.telegram-chat-options button {
-  display: grid;
-  gap: 3px;
-  padding: 11px 13px;
-  border: 1px solid #414754;
-  border-radius: 8px;
-  background: #20232c;
-  color: var(--text-primary);
-  text-align: left;
-  cursor: pointer;
-}
-
-.telegram-chat-options button.is-selected {
-  border-color: #c98c4d;
-  background: rgba(201, 140, 77, 0.12);
-}
-
-.telegram-chat-options strong {
-  font-size: 16px;
-}
-
-.telegram-chat-options small {
-  color: #a9b1c3;
-  font-size: 14px;
 }
 
 .settings-modal label {

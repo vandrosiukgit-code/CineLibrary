@@ -102,6 +102,23 @@ def save_media_sync_settings(payload: MediaSyncSettings, request: Request):
 
 @router.post("/media-sync")
 def run_media_sync(request: Request):
+    return _run_media_sync(request)
+
+
+@router.post("/media-sync/jobs", status_code=202)
+def start_media_sync_job(request: Request):
+    return request.app.state.media_sync_jobs.start(lambda progress, _: _run_media_sync(request, progress))
+
+
+@router.get("/media-sync/jobs/{job_id}")
+def get_media_sync_job(job_id: str, request: Request):
+    try:
+        return request.app.state.media_sync_jobs.get(job_id)
+    except RecommendationJobNotFoundError as error:
+        raise HTTPException(status_code=404, detail="Проверка медиатеки недоступна.") from error
+
+
+def _run_media_sync(request: Request, progress=None):
     if not sync_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Синхронизация уже запущена.")
     try:
@@ -120,7 +137,7 @@ def run_media_sync(request: Request):
                 people_sync=PeopleSynchronizer(tmdb, request.app.state.people_repository),
             )
 
-        return sync_media(movies, LocalPath(settings["root"]), tuple(map(LocalPath, settings["excluded"])), create_importer)
+        return sync_media(movies, LocalPath(settings["root"]), tuple(map(LocalPath, settings["excluded"])), create_importer, progress=progress)
     except (ReplicateConfigurationError, TMDBConfigurationError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     except (OSError, ValueError) as error:

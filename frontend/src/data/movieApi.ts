@@ -51,7 +51,7 @@ export interface MovieView {
   inWishlist: boolean
 }
 
-function toMovieView(movie: MovieRecord): MovieView {
+export function toMovieView(movie: MovieRecord): MovieView {
   return {
     id: movie.id,
     tmdbId: movie.tmdbId,
@@ -156,6 +156,32 @@ export async function findTelegramChats(botToken?: string): Promise<TelegramChat
   })
   if (!response.ok) throw await readApiError(response, 'Не удалось найти личный чат')
   return (await response.json()) as TelegramChat[]
+}
+
+export interface ExternalIntegration {
+  id: string
+  name: string
+  description: string
+  documentationUrl: string
+  credentialsUrl: string
+  configured: boolean
+  credentialFields: { id: string; label: string; type: 'password'; required: boolean }[]
+}
+
+export async function loadIntegrations(): Promise<ExternalIntegration[]> {
+  const response = await fetch('/api/settings/integrations')
+  if (!response.ok) throw new Error('Не удалось получить список сервисов')
+  return response.json()
+}
+
+export async function submitIntegration(id: string, fields: Record<string, string>, check: boolean) {
+  const url = '/api/settings/integrations/' + encodeURIComponent(id)
+  const response = await fetch(check ? url + '/check' : url, {
+    method: check ? 'POST' : 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(fields),
+  })
+  if (!response.ok) throw await readApiError(response, 'Не удалось выполнить запрос')
 }
 
 export async function loadAPICredentials(): Promise<APICredentialsSettings> {

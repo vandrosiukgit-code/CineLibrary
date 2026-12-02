@@ -89,7 +89,17 @@ def test_sync_settings_and_main_action_refresh_catalog_without_ai_for_known_id(t
         saved = client.put(f"{route}/settings", json={"root": str(root), "excluded": ["Excluded"]})
         assert saved.status_code == 200, saved.text
         assert client.get(f"{route}/settings").json() == saved.json()
-        assert client.post(route).json() == {"matched": 1, "pending": [], "errors": {}}
+        started = client.post(f"{route}/jobs")
+        assert started.status_code == 202
+        job_path = f"{route}/jobs/{started.json()['job_id']}"
+        deadline = monotonic() + 3
+        job = client.get(job_path).json()
+        while job["status"] in {"pending", "running"} and monotonic() < deadline:
+            sleep(0.02)
+            job = client.get(job_path).json()
+        assert job["status"] == "completed", job
+        assert job["result"] == {"matched": 1, "pending": [], "errors": {}}
+        assert any(log["message"].startswith("[100%]") for log in job["logs"])
         assert client.get("/api/movies/4").json()["availability"] == "available"
         film.rename(film.with_suffix(".mkv.!qb"))
         client.post(route).raise_for_status()
@@ -141,3 +151,27 @@ def test_ready_copy_replaces_pathless_download_status_even_if_import_fails(tmp_p
         unknown.unlink()
         media_sync.sync_media(movies, root, ())
         assert movies.get_movie(4)["availability"] == "missing"
+
+
+def test_existing_unlinked_files_do_not_restart_import(tmp_path):
+    root = tmp_path / "films"
+    touch(root, "CL-000004_Ex_Machina.mkv")
+    touch(root, "Old film.mkv")
+    seed = Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql"
+    attempted = []
+
+    class Importer:
+        def run(self, names, *args, **kwargs):
+            attempted.extend(names)
+            return {"items": [{"input_text": name, "movie_id": None} for name in names]}
+
+    with TestClient(create_app(tmp_path / "test.db", seed_path=seed)) as client:
+        movies = client.app.state.movie_repository
+        media_sync.sync_media(movies, root, ())
+        first = media_sync.sync_media(movies, root, (), Importer)
+        assert first["pending"] == ["Old film.mkv"]
+        assert attempted == []
+        touch(root, "New film.mkv")
+        media_sync.sync_media(movies, root, (), Importer)
+        media_sync.sync_media(movies, root, (), Importer)
+        assert attempted == ["New film"]

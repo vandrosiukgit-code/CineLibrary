@@ -32,6 +32,11 @@ def create_app(
             database.seed(seed_path)
         application.state.movie_repository = MovieRepository(database)
         application.state.media_sync_scheduler = MediaSyncScheduler(application.state.movie_repository)
+        application.state.media_sync_jobs = RecommendationJobManager(
+            created_message="[0%] Синхронизация поставлена в очередь.",
+            running_message="Начинаем синхронизацию медиатеки.",
+            completed_message="Синхронизация завершена.",
+        )
         application.state.people_repository = PeopleRepository(database)
         application.state.recommendation_sessions = RecommendationSessionStore()
         application.state.recommendation_jobs = RecommendationJobManager()
