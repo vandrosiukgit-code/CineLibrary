@@ -28,6 +28,11 @@ export interface LibraryOptions {
 }
 
 export interface MovieView {
+  mediaType: 'movie' | 'tv' | null
+  documentary: boolean
+  tmdbRating: number | null
+  inLibrary: boolean
+  hasPersonalMarks: boolean
   id: number
   tmdbId: number | null
   title: string
@@ -52,7 +57,14 @@ export interface MovieView {
 }
 
 export function toMovieView(movie: MovieRecord): MovieView {
+  const source = movie.sources.map(item => /^https?:\/\/(?:(?:www|api)\.)?themoviedb\.org\/(?:3\/)?(movie|tv)\/(\d+)\b/i.exec(item.sourceUrl))
+    .find(match => match && Number(match[2]) === movie.tmdbId)
   return {
+    mediaType: source ? source[1] === 'tv' ? 'tv' : 'movie' : null,
+    documentary: movie.genres.some(g => [g.canonicalName, g.displayName].some(name => /^(documentary|документальный|документальное кино)$/i.test(name))),
+    tmdbRating: movie.tmdbRating,
+    inLibrary: movie.inLibrary,
+    hasPersonalMarks: movie.hasPersonalMarks,
     id: movie.id,
     tmdbId: movie.tmdbId,
     title: movie.title,
@@ -268,7 +280,7 @@ export async function loadTasteTags(
 }
 
 export async function loadGenres(signal?: AbortSignal): Promise<string[]> {
-  const response = await fetch(`${API_URL}/genres?watched=true`, { signal })
+  const response = await fetch(`${API_URL}/genres?personalLibrary=true`, { signal })
   if (!response.ok) throw new Error('Не удалось загрузить жанры')
   return (await response.json()) as string[]
 }
@@ -280,7 +292,7 @@ export async function loadMovies(
   signal?: AbortSignal,
 ): Promise<MovieView[]> {
   const parameters = new URLSearchParams()
-  parameters.set('watched', 'true')
+  parameters.set('personalLibrary', 'true')
   if (search.trim()) parameters.set('search', search.trim())
   if (filter === 'high-rated') parameters.set('personalRatingMin', '4')
   if (filter === 'rewatch') parameters.set('tagCode', 'outcome:rewatch')

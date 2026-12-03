@@ -39,6 +39,9 @@ export interface MovieUserData {
 }
 
 export interface MovieRecord {
+  sources: { sourceUrl: string }[]
+  inLibrary: boolean
+  hasPersonalMarks: boolean
   id: number
   title: string
   originalTitle: string

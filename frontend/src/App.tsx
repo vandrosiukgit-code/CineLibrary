@@ -1,17 +1,16 @@
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
+import { CatalogControls, CatalogIcon, CatalogMenu, CatalogSortMenu } from './components/CatalogControls'
+import { compareMovies, initialFilters, matchesCatalog, savedSort, type CatalogSort } from './data/catalogFilters'
 import { ExternalAPIDialog, TelegramDialog } from './components/ConnectionSettings'
 import { RecommendationResults } from './components/RecommendationResults'
 import {
   loadDownloadRequests,
-  loadGenres,
   loadTasteTags,
   loadMovies,
   requestMoviesByTmdb,
   saveUserData,
-  type LibraryFilter,
-  type LibrarySort,
   type MovieView,
   type TasteTagDefinition,
 } from './data/movieApi'
@@ -82,7 +81,7 @@ interface ConfiguratorSelection<Relation extends string> {
 
 const availabilityLabels = {
   available: 'На диске',
-  downloading: 'Скачивается',
+  downloading: 'Загружается',
   missing: 'Нет на диске',
 }
 
@@ -118,14 +117,16 @@ function App() {
   useEffect(() => {
     if (isMenuOpen) settingsSidebar.current?.querySelector('button')?.focus()
   }, [isMenuOpen])
-  const [movies, setMovies] = useState<MovieView[]>([])
+
   const [knownMovies, setKnownMovies] = useState<MovieView[]>([])
+  const [changingWatchId, setChangingWatchId] = useState<number | null>(null)
   const [search, setSearch] = useState('')
-  const [filter] = useState<LibraryFilter>('all')
-  const [genre, setGenre] = useState('')
-  const [availability, setAvailability] = useState<AvailabilityStatus | ''>('')
-  const [sort, setSort] = useState<LibrarySort>('release_desc')
-  const [knownGenres, setKnownGenres] = useState<string[]>([])
+  const [filters, setFilters] = useState(initialFilters)
+  const [sort, setSort] = useState<CatalogSort>(savedSort)
+  const movies = useMemo(() => knownMovies
+    .filter(movie => matchesCatalog(movie, filters, search))
+    .sort((a, b) => compareMovies(a, b, sort)), [knownMovies, filters, search, sort])
+  const knownGenres = Array.from(new Set(knownMovies.flatMap(movie => movie.genres))).sort((a,b) => a.localeCompare(b,'ru'))
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState('')
   const [selectedMovie, setSelectedMovie] = useState<MovieView | null>(null)
@@ -173,7 +174,7 @@ function App() {
     useState<ConfiguratorSelection<PreferenceRelation>[]>([])
   const [configuratorSearch, setConfiguratorSearch] = useState('')
   const [referenceGenre, setReferenceGenre] = useState('')
-  const [referenceSort, setReferenceSort] = useState<LibrarySort>('release_desc')
+  const [referenceSort, setReferenceSort] = useState<CatalogSort>('rating_desc')
   const [genreCandidate, setGenreCandidate] = useState('')
   const [genreCandidateRelation, setGenreCandidateRelation] =
     useState<PreferenceRelation>('prefer')
@@ -358,8 +359,8 @@ function App() {
       personalRating: localMovie?.personalRating ?? null,
       overview: localMovie?.overview ?? '',
       role: credit.character || credit.job,
-      inLibrary: localMovie !== null,
-      availability: localMovie?.availability ?? 'missing',
+      inLibrary: credit.inLibrary,
+      availability: localMovie?.availability ?? credit.availability,
       tmdbMovieId: credit.tmdbMovieId,
       localMovieId: localMovie?.id ?? null,
       top: showAbove ? undefined : bounds.bottom,
@@ -402,56 +403,12 @@ function App() {
 
   useEffect(() => {
     const controller = new AbortController()
-    const timer = window.setTimeout(() => {
-      setIsLoading(true)
-      setError('')
-      loadMovies(search, filter, { genre, sort, availability }, controller.signal)
-        .then((loadedMovies) => {
-          setMovies(loadedMovies)
-          setKnownMovies((currentMovies) => {
-            const movieById = new Map(
-              currentMovies.map((movie) => [movie.id, movie]),
-            )
-            loadedMovies.forEach((movie) => movieById.set(movie.id, movie))
-            return Array.from(movieById.values())
-          })
-          setKnownGenres((currentGenres) =>
-            Array.from(
-              new Set([
-                ...currentGenres,
-                ...loadedMovies.flatMap((movie) => movie.genres),
-              ]),
-            ).sort((left, right) => left.localeCompare(right, 'ru')),
-          )
-        })
-        .catch((requestError: unknown) => {
-          if (requestError instanceof DOMException && requestError.name === 'AbortError') {
-            return
-          }
-          setError('Не удалось подключиться к базе фильмов. Запустите backend.')
-        })
-        .finally(() => setIsLoading(false))
-    }, 200)
-
-    return () => {
-      window.clearTimeout(timer)
-      controller.abort()
-    }
-  }, [search, filter, genre, sort, availability, catalogRevision])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    loadGenres(controller.signal)
-      .then((genres) =>
-        setKnownGenres(
-          genres.sort((left, right) => left.localeCompare(right, 'ru')),
-        ),
-      )
-      .catch((requestError: unknown) => {
-        if (requestError instanceof DOMException && requestError.name === 'AbortError') {
-          return
-        }
-      })
+    setIsLoading(true)
+    setError('')
+    loadMovies('', 'all', { genre: '', sort: 'title_asc' }, controller.signal)
+      .then(items => { if (!controller.signal.aborted) setKnownMovies(items) })
+      .catch(() => { if (!controller.signal.aborted) setError('Не удалось загрузить библиотеку.') })
+      .finally(() => { if (!controller.signal.aborted) setIsLoading(false) })
     return () => controller.abort()
   }, [catalogRevision])
 
@@ -675,14 +632,7 @@ function App() {
         return referenceSearchTokens.every((token) => searchable.includes(token))
           && (!referenceGenre || movie.genres.includes(referenceGenre))
       })
-      .sort((left, right) => {
-        if (referenceSort === 'release_asc') return left.year - right.year
-        if (referenceSort === 'release_desc') return right.year - left.year
-        if (referenceSort === 'rating_desc') {
-          return (right.personalRating ?? -1) - (left.personalRating ?? -1)
-        }
-        return left.title.localeCompare(right.title, 'ru')
-      })
+      .sort((left, right) => compareMovies(left, right, referenceSort))
       .slice(0, 12)
     : []
 
@@ -888,23 +838,7 @@ function App() {
   ) => {
     try {
       const updatedMovie = await saveUserData(movie.id, changes)
-      setMovies((currentMovies) =>
-        currentMovies.map((item) =>
-          item.id === updatedMovie.id ? updatedMovie : item,
-        ).filter((item) => {
-          if (filter === 'high-rated') return (item.personalRating ?? 0) >= 4
-          if (filter === 'rewatch') {
-            return item.feedbackTagCodes.includes('outcome:rewatch')
-          }
-          if (filter === 'disliked') {
-            return item.personalRating !== null && item.personalRating <= 2
-          }
-          if (filter === 'unrated') return item.personalRating === null
-          if (filter === 'untagged') return item.feedbackTagCodes.length === 0
-          return true
-        }),
-      )
-      setSelectedMovie(updatedMovie)
+      setSelectedMovie(current => current?.id === updatedMovie.id ? updatedMovie : current)
       setKnownMovies((currentMovies) => {
         const exists = currentMovies.some((item) => item.id === updatedMovie.id)
         return exists
@@ -916,7 +850,9 @@ function App() {
       setError('')
       return true
     } catch {
-      setError('Не удалось сохранить личные отметки.')
+      setError(changes.watched === undefined
+        ? 'Не удалось сохранить личные отметки.'
+        : 'Не удалось изменить статус просмотра.')
       return false
     }
   }
@@ -1124,9 +1060,9 @@ function App() {
           <div className="welcome-actions">
             <button
               className="library-import-button"
-              onClick={() => setIsLibraryImportOpen(true)}
+              title="Добавить просмотренные фильмы" onClick={() => setIsLibraryImportOpen(true)}
             >
-              Добавить просмотренные фильмы
+              Добавить фильмы
             </button>
             <button type="button" className="library-import-button" disabled={isMediaSyncing} onClick={() => void openMediaSettings()}>
               {isMediaSyncing ? 'Синхронизация…' : 'Синхронизация медиатеки'}
@@ -1180,56 +1116,10 @@ function App() {
             <div>
               <h2>Моя библиотека</h2>
 
-              <p>
-                Фильмы из вашей коллекции
-              </p>
+              {!isLoading && <p aria-live="polite">Найдено: {movies.length} из {knownMovies.length}</p>}
             </div>
           </div>
-
-          <div className="library-controls">
-            <label className="search-field">
-              <span className="visually-hidden">Поиск фильмов</span>
-              <input
-                type="search"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Название, актёр или режиссёр"
-              />
-            </label>
-
-            <select
-              value={genre}
-              onChange={(event) => setGenre(event.target.value)}
-              aria-label="Фильтр по жанру"
-            >
-              <option value="">Все жанры</option>
-              {knownGenres.map((item) => (
-                <option value={item} key={item}>{item}</option>
-              ))}
-            </select>
-
-            <select
-              value={availability}
-              onChange={(event) => setAvailability(event.target.value as AvailabilityStatus | '')}
-              aria-label="Наличие на диске"
-            >
-              <option value="">Наличие на диске: все</option>
-              {Object.entries(availabilityLabels).map(([value, label]) => (
-                <option value={value} key={value}>{label}</option>
-              ))}
-            </select>
-
-            <select
-              value={sort}
-              onChange={(event) => setSort(event.target.value as LibrarySort)}
-              aria-label="Сортировка фильмов"
-            >
-              <option value="release_desc">Сначала новые</option>
-              <option value="release_asc">Сначала старые</option>
-              <option value="title_asc">По названию</option>
-              <option value="rating_desc">По моей оценке</option>
-            </select>
-          </div>
+          <CatalogControls f={filters} change={setFilters} genres={knownGenres} search={search} setSearch={setSearch} sort={sort} setSort={setSort} />
 
           {error && <div className="library-message error-message">{error}</div>}
 
@@ -1244,7 +1134,7 @@ function App() {
           <div className="movie-grid">
             {movies.map((movie) => (
               <article
-                className={`movie-card status-${movie.availability}`}
+                className="movie-card"
                 key={movie.id}
               >
                 <button
@@ -1260,42 +1150,44 @@ function App() {
                       alt={movie.title}
                     />
 
-                    {movie.rating !== null && (
-                      <div className="movie-rating">
-                        ★ {movie.rating.toFixed(1)}
-                      </div>
-                    )}
-
-                    {movie.isNew && (
-                      <div className="movie-new">
-                        NEW
-                      </div>
-                    )}
-
-                    {movie.watched && (
-                      <div
-                        className="movie-watched"
-                        title="Просмотрено"
-                      >
-                        ✓
-                      </div>
-                    )}
-
-                    <div
-                      className={`movie-availability availability-${movie.availability}`}
-                    >
-                      <span className="availability-dot" />
-                      {availabilityLabels[movie.availability]}
-                    </div>
+                    {movie.tmdbRating !== null && <div className="movie-rating" aria-label={`Рейтинг TMDB ${movie.tmdbRating}`}>★ {movie.tmdbRating.toFixed(1)}</div>}
                   </div>
                 </button>
 
                 <div className="movie-info">
-                  <h3>{movie.title}</h3>
+                  <h3 title={movie.title}>{movie.title}</h3>
 
                   <p>
                     {movie.year} · {movie.genre}
                   </p>
+                  <div className="catalog-statuses">
+                    <span className={'disk-'+movie.availability}><CatalogIcon name="film"/>{availabilityLabels[movie.availability]}</span>
+                    <span className={movie.hasPersonalMarks ? 'personal-marks-present' : ''}><CatalogIcon name={movie.hasPersonalMarks ? 'marked' : 'empty'}/>{movie.hasPersonalMarks ? 'Отметки есть' : 'Нет отметок'}</span>
+                  </div>
+                  <div className="catalog-actions">
+                  <button type="button" className="watch-status-button"
+                    aria-label={`${movie.title}: ${movie.watched ? 'отметить «Хочу посмотреть»' : 'отметить «Посмотрел»'}`}
+                    disabled={changingWatchId !== null}
+                    onClick={async () => {
+                      setChangingWatchId(movie.id)
+                      try { await applyUserData(movie, { watched: !movie.watched }) }
+                      finally { setChangingWatchId(null) }
+                    }}>
+                    <CatalogIcon name={movie.watched ? 'eye' : 'bookmark'}/>
+                    {changingWatchId === movie.id ? 'Сохраняем…' : movie.watched ? 'Посмотрел' : 'Хочу посмотреть'}
+                  </button>
+                    <CatalogMenu label={'Действия: '+movie.title} value="⋮">{close =>
+                      <button className="catalog-delete" disabled={changingWatchId !== null} onClick={async () => {
+                        close()
+                        if (!window.confirm('Удалить «'+movie.title+'» из личной библиотеки? Просмотр, оценка, теги и комментарий будут удалены. Файлы на диске сохранятся.')) return
+                        try {
+                          const response = await fetch('/api/movies/'+movie.id+'/library-entry', {method:'DELETE'})
+                          if (!response.ok) throw new Error()
+                          setKnownMovies(items => items.filter(item => item.id !== movie.id))
+                          setCatalogRevision(revision => revision+1)
+                        } catch { setError('Не удалось удалить фильм из личной библиотеки.') }
+                      }}><CatalogIcon name="trash"/>Удалить из каталога</button>}</CatalogMenu>
+                  </div>
                 </div>
               </article>
             ))}
@@ -1637,16 +1529,7 @@ function App() {
                           <option value={item} key={item}>{item}</option>
                         ))}
                       </select>
-                      <select
-                        value={referenceSort}
-                        onChange={(event) => setReferenceSort(event.target.value as LibrarySort)}
-                        aria-label="Сортировка фильмов-ориентиров"
-                      >
-                        <option value="release_desc">Сначала новые</option>
-                        <option value="release_asc">Сначала старые</option>
-                        <option value="title_asc">По названию</option>
-                        <option value="rating_desc">По моей оценке</option>
-                      </select>
+                      <CatalogSortMenu sort={referenceSort} change={setReferenceSort} />
                     </div>
                     {!normalizedReferenceSearch && !referenceGenre && (
                       <p className="configurator-search-hint">
@@ -1973,15 +1856,15 @@ function App() {
                     {availabilityLabels[selectedMovie.availability]}
                   </div>}
 
-                  {selectedMovie.watched && (
+                  {selectedMovie.inLibrary && (
                     <span className="modal-flag watched-flag">
-                      ✓ Просмотрен
+                      {selectedMovie.watched ? 'Посмотрел' : 'Хочу посмотреть'}
                     </span>
                   )}
 
-                  {selectedMovie.inWishlist && (
-                    <span className="modal-flag wishlist-flag">
-                      ♡ В списке желаний
+                  {selectedMovie.inLibrary && (
+                    <span className="modal-flag">
+                      {selectedMovie.hasPersonalMarks ? 'Отметки есть' : 'Нет отметок'}
                     </span>
                   )}
 

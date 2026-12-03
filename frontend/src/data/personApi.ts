@@ -1,3 +1,5 @@
+import type { AvailabilityStatus } from './movieCatalog'
+
 const API_URL = '/api/people'
 
 export interface PersonFilmographyItem {
@@ -13,6 +15,7 @@ export interface PersonFilmographyItem {
   posterUrl: string | null
   voteAverage: number | null
   inLibrary: boolean
+  availability: AvailabilityStatus
 }
 
 export interface PersonRecord {
