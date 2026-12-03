@@ -1,5 +1,21 @@
 import type { MovieView } from './movieApi'
 
+export const availabilityLabels = {
+  available: 'На диске',
+  downloading: 'Загружается',
+  missing: 'Нет на диске',
+}
+
+export const availabilityDescriptions = {
+  available: 'В медиатеке зарегистрирована готовая копия.',
+  downloading: 'В медиатеке зарегистрирована незавершённая копия.',
+  missing: 'В каталоге нет сведений о копии в медиатеке.',
+}
+
+export const watchLabels = { yes: 'Посмотрел', no: 'Хочу посмотреть' }
+export const marksLabels = { yes: 'Отметки есть', no: 'Нет отметок' }
+export const marksDescription = 'Личная оценка, теги или комментарий.'
+
 export const sortGroups = [
   ['Персональные оценки', ['rating_desc', 'Лучшие по моей оценке'], ['rating_asc', 'Худшие по моей оценке']],
   ['Персональные отметки', ['marks_desc', 'Сначала с отметками'], ['marks_asc', 'Сначала без отметок']],

@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import json
+from collections import OrderedDict
+from collections.abc import Callable
+from concurrent.futures import Future
+from threading import Lock
+from time import monotonic
+from typing import Any
+
+from app.clients.tmdb import TMDBAPIError, TMDBClient, TMDBConfigurationError
+from app.repositories.people import PeopleRepository
+from app.schemas.people import FilmographyMediaType
+
+
+class FilmographyService:
+    def __init__(
+        self,
+        repository: PeopleRepository,
+        *,
+        max_entries: int = 128,
+        max_bytes: int = 16 * 1024 * 1024,
+        ttl: float = 30 * 60,
+    ) -> None:
+        self.repository = repository
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        self.ttl = ttl
+        self._entries: OrderedDict[tuple[str, int], tuple[float, bytes]] = OrderedDict()
+        self._pending: dict[tuple[str, int], Future[bytes]] = {}
+        self._size = 0
+        self._lock = Lock()
+
+    def get_person(self, person_id: int) -> dict[str, Any] | None:
+        person = self.repository.get_person(person_id)
+        if person is None:
+            return None
+        tmdb_id = person["tmdb_id"]
+        try:
+            credits = self._load(("person", tmdb_id), lambda: self._fetch_credits(tmdb_id))
+            unavailable = False
+        except (TMDBAPIError, TMDBConfigurationError):
+            credits = self.repository.get_legacy_filmography(person_id)
+            unavailable = not credits
+
+        matches = self.repository.match_filmography(
+            {credit["tmdb_movie_id"] for credit in credits}
+        )
+        unmatched = {"local_movie_id": None, "in_library": False, "availability": None}
+        person["filmography"] = [
+            {**credit, **matches.get((credit["media_type"], credit["tmdb_movie_id"]), unmatched)}
+            for credit in credits
+        ]
+        person["filmography_unavailable"] = unavailable
+        return person
+
+    def get_work(self, media_type: FilmographyMediaType, tmdb_id: int) -> dict[str, Any]:
+        def fetch() -> dict[str, Any]:
+            data = TMDBClient.from_environment().get_filmography_work(media_type, tmdb_id)
+            work = self._project_work(data, media_type)
+            if work is None or work["tmdb_movie_id"] != tmdb_id:
+                raise TMDBAPIError("TMDB returned incomplete or mismatched work data")
+            return work
+
+        return self._load((media_type, tmdb_id), fetch)
+
+    def _load(
+        self, key: tuple[str, int], fetch: Callable[[], Any]
+    ) -> Any:
+        with self._lock:
+            now = monotonic()
+            for expired in [key for key, (expires_at, _) in self._entries.items() if expires_at <= now]:
+                self._size -= len(self._entries.pop(expired)[1])
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return json.loads(self._entries[key][1])
+            pending = self._pending.get(key)
+            first_request = pending is None
+            if pending is None:
+                pending = self._pending[key] = Future()
+
+        if not first_request:
+            return json.loads(pending.result())
+
+        try:
+            result = fetch()
+            payload = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
+            with self._lock:
+                if len(payload) <= self.max_bytes and self.max_entries > 0:
+                    while self._entries and (
+                        len(self._entries) >= self.max_entries
+                        or self._size + len(payload) > self.max_bytes
+                    ):
+                        _, (_, evicted) = self._entries.popitem(last=False)
+                        self._size -= len(evicted)
+                    self._entries[key] = (monotonic() + self.ttl, payload)
+                    self._size += len(payload)
+            pending.set_result(payload)
+            return result
+        except Exception as error:
+            pending.set_exception(error)
+            raise
+        finally:
+            with self._lock:
+                del self._pending[key]
+
+    def _fetch_credits(self, tmdb_id: int) -> list[dict[str, Any]]:
+        tmdb = TMDBClient.from_environment()
+        data = tmdb.get_person_filmography(tmdb_id)
+        credits = []
+        seen = set()
+        genres_by_type = {}
+        for kind in ("cast", "crew"):
+            for item in data.get(kind) or []:
+                media_type = item.get("media_type")
+                if media_type not in ("movie", "tv"):
+                    continue
+                work = self._project_work(item, media_type)
+                if work is None:
+                    continue
+                credit = (item.get("character"), item.get("department"), item.get("job"))
+                key = (kind, media_type, work["tmdb_movie_id"], *credit)
+                if key in seen:
+                    continue
+                seen.add(key)
+                genre_ids = item.get("genre_ids") or []
+                if genre_ids and not work["genres"]:
+                    if media_type not in genres_by_type:
+                        try:
+                            genres = self._load(
+                                (f"genres-{media_type}", 0),
+                                lambda: tmdb.get_genres(media_type)["genres"],
+                            )
+                        except TMDBAPIError:
+                            genres = []
+                        genres_by_type[media_type] = {
+                            entry["id"]: entry["name"] for entry in genres
+                        }
+                    names = genres_by_type[media_type]
+                    work["genres"] = [names[genre_id] for genre_id in genre_ids if genre_id in names]
+                documentary = (
+                    99 in genre_ids
+                    or any(genre.get("id") == 99 for genre in item.get("genres") or [])
+                )
+                credits.append({
+                    **work, "credit_kind": kind, "character": credit[0],
+                    "department": credit[1], "job": credit[2], "documentary": documentary,
+                })
+        return sorted(credits, key=lambda item: (-(item["release_year"] or 0), item["title"]))
+
+    @staticmethod
+    def _project_work(item: dict[str, Any], media_type: FilmographyMediaType) -> dict[str, Any] | None:
+        if media_type == "movie":
+            title = item.get("title")
+            original_title = item.get("original_title")
+            date = item.get("release_date")
+        else:
+            title = item.get("name")
+            original_title = item.get("original_name")
+            date = item.get("first_air_date")
+        tmdb_id = item.get("id")
+        title = title or original_title
+        if not isinstance(tmdb_id, int) or tmdb_id <= 0 or not title:
+            return None
+        year = (date or "")[:4]
+        poster = item.get("poster_path")
+        return {
+            "media_type": media_type,
+            "tmdb_movie_id": tmdb_id,
+            "title": title,
+            "original_title": original_title or title,
+            "release_year": int(year) if len(year) == 4 and year.isdecimal() else None,
+            "poster_url": f"https://image.tmdb.org/t/p/w185{poster}" if poster else None,
+            "overview": item.get("overview") or None,
+            "genres": [genre["name"] for genre in item.get("genres") or [] if genre.get("name")],
+            "vote_average": None if item.get("vote_count") == 0 else item.get("vote_average"),
+        }

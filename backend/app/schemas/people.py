@@ -1,23 +1,37 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
+from app.schemas.movies import AvailabilityStatus
 
 
-class PersonFilmographyRead(BaseModel):
+FilmographyMediaType = Literal["movie", "tv"]
+
+
+class FilmographyWorkRead(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
+    media_type: FilmographyMediaType = Field(serialization_alias="mediaType")
     tmdb_movie_id: int = Field(serialization_alias="tmdbMovieId")
-    local_movie_id: int | None = Field(serialization_alias="localMovieId")
-    credit_kind: str = Field(serialization_alias="creditKind")
     title: str
     original_title: str = Field(serialization_alias="originalTitle")
     release_year: int | None = Field(serialization_alias="releaseYear")
+    poster_url: str | None = Field(serialization_alias="posterUrl")
+    vote_average: float | None = Field(serialization_alias="voteAverage")
+    overview: str | None = None
+    genres: list[str] = Field(default_factory=list)
+
+
+class PersonFilmographyRead(FilmographyWorkRead):
+    documentary: bool = False
+    local_movie_id: int | None = Field(serialization_alias="localMovieId")
+    credit_kind: Literal["cast", "crew"] = Field(serialization_alias="creditKind")
     character: str | None
     department: str | None
     job: str | None
-    poster_url: str | None = Field(serialization_alias="posterUrl")
-    vote_average: float | None = Field(serialization_alias="voteAverage")
     in_library: bool = Field(serialization_alias="inLibrary")
+    availability: AvailabilityStatus | None
 
 
 class PersonRead(BaseModel):
@@ -43,6 +57,7 @@ class PersonRead(BaseModel):
     last_refreshed_at: str = Field(serialization_alias="lastRefreshedAt")
     next_refresh_at: str = Field(serialization_alias="nextRefreshAt")
     filmography: list[PersonFilmographyRead]
+    filmography_unavailable: bool = Field(serialization_alias="filmographyUnavailable")
 
 
 class PeopleSyncResult(BaseModel):

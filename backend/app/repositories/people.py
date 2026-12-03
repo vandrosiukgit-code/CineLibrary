@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import calendar
 import json
-import sqlite3
+import re
 from datetime import datetime, timezone
 from typing import Any
 
 from app.database import MovieDatabase
+from app.repositories.movies import LOCAL_LIBRARY_OWNER_ID, MOVIE_AVAILABILITY_SQL
 
 
 class PeopleRepository:
@@ -117,9 +118,6 @@ class PeopleRepository:
             person_id = connection.execute(
                 "SELECT id FROM people WHERE tmdb_id = ?", (bundle["id"],)
             ).fetchone()["id"]
-            self._replace_filmography(
-                connection, person_id, bundle.get("movie_credits") or {}
-            )
             return person_id, existing is None
 
     def link_movie_credit(
@@ -179,106 +177,74 @@ class PeopleRepository:
                         credit.get("job"),
                     ),
                 )
-            connection.execute(
-                """
-                UPDATE person_filmography
-                SET local_movie_id = ?
-                WHERE person_id = ? AND tmdb_movie_id = (
-                    SELECT tmdb_id FROM movies WHERE id = ?
-                )
-                """,
-                (movie_id, person_id, movie_id),
-            )
 
     def get_person(self, person_id: int) -> dict[str, Any] | None:
         with self.database.connect() as connection:
             person = connection.execute(
                 "SELECT * FROM people WHERE id = ?", (person_id,)
             ).fetchone()
-            if person is None:
-                return None
-            credits = connection.execute(
+        if person is None:
+            return None
+        result = dict(person)
+        result["also_known_as"] = json.loads(result["also_known_as"])
+        return result
+
+    def get_legacy_filmography(self, person_id: int) -> list[dict[str, Any]]:
+        with self.database.connect() as connection:
+            rows = connection.execute(
                 """
-                SELECT tmdb_movie_id, local_movie_id, credit_kind, title,
-                       original_title, release_year, character, department,
-                       job, poster_url, vote_average
+                SELECT 'movie' AS media_type, tmdb_movie_id, credit_kind,
+                       title, original_title, release_year, character,
+                       department, job, poster_url, vote_average
                 FROM person_filmography
                 WHERE person_id = ?
                 ORDER BY release_year IS NULL, release_year DESC, title
                 """,
                 (person_id,),
             ).fetchall()
-            result = dict(person)
-            result["also_known_as"] = json.loads(result["also_known_as"])
-            result["filmography"] = [
-                {**dict(row), "in_library": row["local_movie_id"] is not None}
-                for row in credits
-            ]
-            return result
+        return [dict(row) for row in rows]
 
-    @staticmethod
-    def _replace_filmography(
-        connection: sqlite3.Connection,
-        person_id: int,
-        movie_credits: dict[str, Any],
-    ) -> None:
-        connection.execute(
-            "DELETE FROM person_filmography WHERE person_id = ?", (person_id,)
-        )
-        for credit_kind in ("cast", "crew"):
-            for item in movie_credits.get(credit_kind, []):
-                tmdb_movie_id = item.get("id")
-                title = item.get("title") or item.get("original_title")
-                if not tmdb_movie_id or not title:
-                    continue
-                release_date = item.get("release_date") or ""
-                release_year = (
-                    int(release_date[:4]) if len(release_date) >= 4 else None
-                )
-                credit_key = item.get("credit_id") or ":".join(
-                    str(value or "")
-                    for value in (
-                        credit_kind,
-                        tmdb_movie_id,
-                        item.get("character"),
-                        item.get("department"),
-                        item.get("job"),
-                    )
-                )
-                local_movie = connection.execute(
-                    "SELECT id FROM movies WHERE tmdb_id = ?", (tmdb_movie_id,)
-                ).fetchone()
-                poster_path = item.get("poster_path")
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO person_filmography (
-                        person_id, credit_key, tmdb_movie_id, local_movie_id,
-                        credit_kind, title, original_title, release_year,
-                        character, department, job, poster_url, vote_average,
-                        popularity
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        person_id,
-                        credit_key,
-                        tmdb_movie_id,
-                        local_movie["id"] if local_movie else None,
-                        credit_kind,
-                        title,
-                        item.get("original_title") or title,
-                        release_year,
-                        item.get("character"),
-                        item.get("department"),
-                        item.get("job"),
-                        (
-                            f"https://image.tmdb.org/t/p/w185{poster_path}"
-                            if poster_path
-                            else None
-                        ),
-                        item.get("vote_average"),
-                        item.get("popularity"),
-                    ),
-                )
+    def match_filmography(
+        self, tmdb_ids: set[int]
+    ) -> dict[tuple[str, int], dict[str, Any]]:
+        if not tmdb_ids:
+            return {}
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT m.id, m.tmdb_id, ud.library_owner_id = ? AS in_library,
+                       {MOVIE_AVAILABILITY_SQL} AS availability,
+                       (SELECT json_group_array(source_url)
+                        FROM movie_sources ms WHERE ms.movie_id = m.id) AS sources
+                FROM movies m
+                LEFT JOIN movie_user_data ud ON ud.movie_id = m.id
+                WHERE m.tmdb_id IN (SELECT value FROM json_each(?))
+                """,
+                (LOCAL_LIBRARY_OWNER_ID, json.dumps(sorted(tmdb_ids))),
+            ).fetchall()
+
+        result = {}
+        for row in rows:
+            tmdb_id = row["tmdb_id"]
+            match = next(
+                (
+                    source for url in json.loads(row["sources"])
+                    if (source := re.match(
+                        r"https?://(?:(?:www|api)\.)?themoviedb\.org/(?:3/)?(movie|tv)/(\d+)\b",
+                        url,
+                        flags=re.IGNORECASE,
+                    )) and int(source[2]) == tmdb_id
+                ),
+                None,
+            )
+            # Older catalogue records do not have a typed TMDB source and used movie IDs.
+            media_type = match[1].lower() if match else "movie"
+            result[media_type, tmdb_id] = {
+                "local_movie_id": row["id"],
+                "in_library": bool(row["in_library"]),
+                "availability": row["availability"],
+            }
+        return result
 
     @staticmethod
     def _add_months(value: datetime, months: int) -> datetime:

@@ -1,6 +1,8 @@
 """Offline browser check. From backend run: python -m tests.filmography_demo"""
 
+import argparse
 import gc
+import signal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -33,15 +35,28 @@ def prepare_demo(db):
             "UPDATE movie_credits SET person_id = ? WHERE canonical_name = 'Denis Villeneuve'",
             (person_id,),
         )
-        connection.execute(
-            """INSERT INTO person_filmography
-               (person_id, credit_key, tmdb_movie_id, local_movie_id, credit_kind, title, original_title)
-               SELECT ?, original_title, tmdb_id, id, 'crew', title, original_title
-               FROM movies WHERE id IN (1, 2)""",
-            (person_id,),
-        )
         connection.execute("UPDATE movie_files SET status = 'missing' WHERE movie_id IN (1, 2)")
     TelegramDeliveryService(db).save_settings("demo-token", "demo-chat")
+
+
+def demo_works(db):
+    with db.connect() as connection:
+        rows = connection.execute(
+            "SELECT tmdb_id, title, original_title, release_year, overview FROM movies WHERE id IN (1, 2)"
+        ).fetchall()
+    return {
+        row["tmdb_id"]: {
+            "id": row["tmdb_id"],
+            "media_type": "movie",
+            "title": row["title"],
+            "original_title": row["original_title"],
+            "release_date": f"{row['release_year']}-01-01",
+            "overview": row["overview"],
+            "job": "Director",
+            "genres": [{"name": "Фантастика"}],
+        }
+        for row in rows
+    }
 
 
 def show_state(db, step):
@@ -57,7 +72,7 @@ def show_state(db, step):
         print(step, [tuple(row) for row in rows], flush=True)
 
 
-def main():
+def main(port: int = 18080):
     if not (DIST / "index.html").is_file():
         raise SystemExit("Run npm run build in frontend first.")
     with TemporaryDirectory(prefix="cinelibrary-demo-") as directory:
@@ -106,17 +121,34 @@ def main():
                 return {"ok": False, "description": "Demo delivery refused"}
             return {"ok": True, "result": {"message_id": 101}}
 
-        # Both targets already exist in the fixture. Only a credits lookup is expected.
+        works = demo_works(db)
         with (
             patch.object(TMDBClient, "from_environment", autospec=True) as tmdb,
             patch.object(TelegramDeliveryService, "_call", telegram_reply),
         ):
             tmdb.return_value.get_movie_credits.return_value = {"cast": [], "crew": []}
-            print("Demo: http://127.0.0.1:18080/index.html", flush=True)
-            uvicorn.run(app, host="127.0.0.1", port=18080)
-        # SQLite connection contexts commit but can keep handles until cyclic GC on Windows.
-        gc.collect()
+            tmdb.return_value.get_person_filmography.return_value = {
+                "cast": [], "crew": [
+                    {key: value for key, value in work.items() if key != "genres"}
+                    for work in works.values()
+                ],
+            }
+            tmdb.return_value.get_filmography_work.side_effect = lambda _media_type, tmdb_id: works[tmdb_id]
+            try:
+                uvicorn.run(app, host="127.0.0.1", port=port)
+            finally:
+                # SQLite connection contexts can keep handles until cyclic GC on Windows.
+                gc.collect()
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=18080,
+                        help="loopback HTTP port (default: %(default)s)")
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+    if hasattr(signal, "SIGBREAK"):
+        # Uvicorn replays this signal after shutdown. Let Python unwind the temporary directory.
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    main(args.port)

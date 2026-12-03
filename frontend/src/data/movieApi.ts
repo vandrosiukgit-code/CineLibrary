@@ -41,6 +41,7 @@ export interface MovieView {
   genre: string
   genres: string[]
   rating: number | null
+  ratingSource: 'IMDb' | 'TMDB' | null
   poster: string | null
   overview: string
   director: MovieCredit | null
@@ -73,6 +74,7 @@ export function toMovieView(movie: MovieRecord): MovieView {
     genre: movie.genres[0]?.displayName ?? 'Без жанра',
     genres: movie.genres.map((genre) => genre.displayName),
     rating: movie.imdbRating ?? movie.tmdbRating,
+    ratingSource: movie.imdbRating !== null ? 'IMDb' : movie.tmdbRating !== null ? 'TMDB' : null,
     poster: movie.posterUrl,
     overview: movie.overview,
     director:

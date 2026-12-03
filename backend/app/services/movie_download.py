@@ -78,7 +78,8 @@ class MovieDownloadService:
                     movie=card,
                     sources=sources,
                     watched=False,
-                )
+                ),
+                personal_library=False,
             )
         elif include_countries:
             try:

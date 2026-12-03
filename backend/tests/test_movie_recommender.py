@@ -109,7 +109,7 @@ def test_movie_dna_signals_combine_original_and_estimated_tags_with_ratings():
 
     profile = TasteProfileBuilder(repository, movie_dna=dna).build()
 
-    repository.list_movies.assert_called_once_with(watched=True, sort="release_desc")
+    repository.list_movies.assert_called_once_with(watched=True, personal_library=True, sort="release_desc")
     assert dna.get.call_args_list == [
         call(157336), call(329865), call(55), call(56), call(57), call(58),
     ]

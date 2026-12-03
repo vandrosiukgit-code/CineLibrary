@@ -56,6 +56,7 @@ def list_movies(
     request: Request,
     search: Annotated[str | None, Query(max_length=200)] = None,
     watched: bool | None = None,
+    personal_library: bool = Query(False, alias="personalLibrary"),
     in_wishlist: bool | None = Query(default=None, alias="inWishlist"),
     availability: Literal["available", "downloading", "missing"] | None = None,
     genre: str | None = None,
@@ -77,6 +78,7 @@ def list_movies(
     return get_repository(request).list_movies(
         search=search,
         watched=watched,
+        personal_library=personal_library,
         in_wishlist=in_wishlist,
         availability=availability,
         genre=genre,
@@ -127,8 +129,15 @@ def list_taste_tags(request: Request):
 
 
 @router.get("/genres", response_model=list[str])
-def list_genres(request: Request, watched: bool | None = None):
-    return get_repository(request).list_genres(watched=watched)
+def list_genres(request: Request, watched: bool | None = None,
+                personal_library: bool = Query(False, alias="personalLibrary")):
+    return get_repository(request).list_genres(watched=watched, personal_library=personal_library)
+
+
+@router.delete("/{movie_id}/library-entry", status_code=204)
+def remove_from_library(movie_id: int, request: Request):
+    if not get_repository(request).remove_from_library(movie_id):
+        raise HTTPException(404, "Фильм отсутствует в личной библиотеке")
 
 
 @router.get(

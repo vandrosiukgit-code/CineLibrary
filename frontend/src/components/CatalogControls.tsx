@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { initialFilters, sortGroups, sortKey, type CatalogSort, type Filters } from '../data/catalogFilters'
+import { availabilityLabels, initialFilters, marksLabels, sortGroups, sortKey, watchLabels, type CatalogSort, type Filters } from '../data/catalogFilters'
 import './CatalogControls.css'
 
 const icons = {
@@ -8,13 +8,14 @@ const icons = {
   empty: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM8 12h8',
   eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z',
   bookmark: 'M6 3h12v18l-6-4-6 4z',
+  book: 'M12 6c-2-2-5-3-9-2v15c4-1 7 0 9 2 2-2 5-3 9-2V4c-4-1-7 0-9 2Zm0 0v15',
   trash: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',
 }
 export function CatalogIcon({name}: {name: keyof typeof icons}) {
   return <svg className="catalog-icon" viewBox="0 0 24 24" aria-hidden="true"><path d={icons[name]}/></svg>
 }
-export function CatalogMenu({ label, value, active, children }: {
-  label: string; value?: string; active?: boolean; children: (close: () => void) => ReactNode
+export function CatalogMenu({ label, value, description, active, children }: {
+  label: string; value?: string; description?: string; active?: boolean; children: (close: () => void) => ReactNode
 }) {
   const id = useId(), panel = useRef<HTMLDivElement>(null), button = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
@@ -44,12 +45,12 @@ export function CatalogMenu({ label, value, active, children }: {
   const close = () => { panel.current?.hidePopover(); button.current?.focus() }
   return <div className="catalog-field">
     <button type="button" className={active ? 'catalog-trigger active' : 'catalog-trigger'} ref={button}
-      popoverTarget={id} aria-expanded={open} aria-label={value ? label + ': ' + value : label} title={value || label}>
+      popoverTarget={id} aria-expanded={open} aria-label={value ? label + ': ' + (description || value) : label} title={description || value || label}>
       <span>{value || label}</span><span aria-hidden="true">▾</span>
     </button>
     <div popover="auto" className="catalog-popover" ref={panel} id={id} aria-label={label}
       onToggle={event => setOpen(event.newState === 'open')}
-      onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); close() } }}>
+      onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close() } }}>
       {children(close)}
     </div></div>
 }
@@ -66,9 +67,11 @@ export function CatalogControls({ f, change, genres, search, setSearch, sort, se
   f: Filters; change: (f: Filters) => void; genres: string[]; search: string; setSearch: (s: string) => void
   sort: CatalogSort; setSort: (s: CatalogSort) => void
 }) {
-  function single(key: 'category'|'availability'|'watch'|'marks', label: string, options: string[][]) {
+  function single(key: 'category'|'availability'|'watch'|'marks', label: string, options: [string, string, (keyof typeof icons)?, string?][]) {
     return <CatalogMenu label={label} active={!!f[key]} value={options.find(([id]) => id && id === f[key])?.[1]}>{close =>
-      options.map(([id, name]) => <button key={id} aria-pressed={f[key] === id} onClick={() => { change({...f,[key]:id}); close() }}>{name}</button>)}</CatalogMenu>
+      options.map(([id, name, icon, tone]) => <button key={id} aria-pressed={f[key] === id} onClick={() => { change({...f,[key]:id}); close() }}>
+        {icon && <span className={tone}><CatalogIcon name={icon}/></span>}{name}
+      </button>)}</CatalogMenu>
   }
   const ratings = [f.rating === null ? '' : 'Моя ≥ ' + f.rating, f.tmdb === null ? '' : 'TMDB ≥ ' + f.tmdb].filter(Boolean).join(', ')
   return <div className="catalog-controls"><div className="catalog-search-row">
@@ -77,14 +80,25 @@ export function CatalogControls({ f, change, genres, search, setSearch, sort, se
     <CatalogSortMenu sort={sort} change={s => {setSort(s); try {localStorage.setItem(sortKey,s)} catch { /* Session selection still applies. */ }}}/>
   </div><div className="catalog-filter-row">
     {single('category','Категория',[['','Все категории'],['movie','Художественные фильмы'],['tv','Сериалы'],['doc','Документальное кино']])}
-    <CatalogMenu label="Жанры" active={!!f.genres.length} value={f.genres.length ? f.genres.length === 1 ? f.genres[0] : 'Жанры: '+f.genres.length : ''}>{() => <>
+    <CatalogMenu label="Жанры" active={!!f.genres.length}
+      value={f.genres.length > 1 ? 'Жанры: ' + f.genres.length : f.genres[0]}
+      description={f.genres.length ? f.genres.join(', ') + (f.genres.length > 1 ? (f.allGenres ? ' · Все выбранные (И)' : ' · Любой выбранный (ИЛИ)') : '') : undefined}>{() => <>
       <button onClick={() => change({...f,genres:[],allGenres:false})}>Все жанры</button>
       <label><input type="checkbox" checked={f.allGenres} onChange={e=>change({...f,allGenres:e.target.checked})}/>Все выбранные (И)</label>
       <small>{f.allGenres ? 'Совпадают все жанры' : 'Совпадает любой жанр (ИЛИ)'}</small>
       {genres.map(g=><label key={g}><input type="checkbox" checked={f.genres.includes(g)} onChange={e=>change({...f,genres:e.target.checked?[...f.genres,g]:f.genres.filter(item=>item!==g)})}/>{g.charAt(0).toLocaleUpperCase('ru')+g.slice(1)}</label>)}</>}</CatalogMenu>
-    {single('availability','Наличие на диске',[['','Любое наличие'],['available','На диске'],['downloading','Загружается'],['missing','Нет на диске']])}
-    {single('watch','Статус просмотра',[['','Любой статус'],['yes','Посмотрел'],['no','Хочу посмотреть']])}
-    {single('marks','Мои отметки',[['','Любые отметки'],['yes','Отметки есть'],['no','Нет отметок']])}
+    {single('availability', 'Наличие на диске', [
+      ['', 'Любое наличие'],
+      ['available', availabilityLabels.available, 'film', 'disk-available'],
+      ['downloading', availabilityLabels.downloading, 'film', 'disk-downloading'],
+      ['missing', availabilityLabels.missing, 'film', 'disk-missing'],
+    ])}
+    {single('watch', 'Статус просмотра', [
+      ['', 'Любой статус'], ['yes', watchLabels.yes, 'eye'], ['no', watchLabels.no, 'bookmark', 'watch-wanted'],
+    ])}
+    {single('marks', 'Мои отметки', [
+      ['', 'Любые отметки'], ['yes', marksLabels.yes, 'marked', 'personal-marks-present'], ['no', marksLabels.no, 'empty'],
+    ])}
     <CatalogMenu label="Оценки" active={!!ratings} value={ratings}>{() => (['rating','tmdb'] as const).map(key => {
       const personal = key === 'rating', name = personal ? 'Моя оценка' : 'Рейтинг TMDB'
       return <section key={key}><label><input type="checkbox" checked={f[key] !== null} onChange={e=>change({...f,[key]:e.target.checked?(personal?4:6):null})}/>{name}</label>

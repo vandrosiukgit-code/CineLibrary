@@ -61,6 +61,8 @@ INSERT INTO movie_user_data (
     (4, 0, NULL, '', 1),
     (5, 1, 5, '', 0);
 
+UPDATE movie_user_data SET library_owner_id = 1 WHERE movie_id IN (1, 2, 3, 4, 5);
+
 INSERT INTO movie_tags (movie_id, tag_id) VALUES
     (1, 1001), (1, 1002),
     (2, 1003), (2, 1004),

@@ -1,8 +1,11 @@
 import pytest
+from unittest.mock import Mock
 from fastapi.testclient import TestClient
 
 from app.agents.movie_librarian import MovieLibrarian, MovieLibrarianOutputError
 from app.main import create_app
+from app.schemas.movies import MovieDraftImportRequest
+from app.services.library_import import LibraryImportService
 
 
 def identified_command(movie_input="Drive My Car"):
@@ -150,6 +153,28 @@ def test_brain_identifies_and_python_builds_card_from_tmdb():
     assert tmdb.bundle_calls == [758866]
 
 
+@pytest.mark.parametrize(
+    ("votes", "expected_rating"),
+    [(0, None), (1, 0.0)],
+)
+def test_tmdb_vote_count_controls_rating_in_catalog(tmp_path, votes, expected_rating):
+    tmdb = FakeTMDB()
+    bundle = tmdb.get_movie_bundle(758866)
+    bundle["localized"].update(vote_average=0.0, vote_count=votes)
+    tmdb.get_movie_bundle = Mock(return_value=bundle)
+    librarian = MovieLibrarian(FakeBrain(), tmdb, FakeRepository())
+    draft = librarian.research_movie("Drive My Car")
+
+    with TestClient(create_app(tmp_path / "catalog.db")) as client:
+        client.app.state.movie_repository.import_draft(
+            MovieDraftImportRequest(movie=draft.movie, sources=draft.sources)
+        )
+        response = client.get("/api/movies", params={"personalLibrary": "true"})
+
+    assert response.status_code == 200
+    assert [movie["tmdbRating"] for movie in response.json()] == [expected_rating]
+
+
 def test_existing_tmdb_movie_is_not_downloaded_again():
     tmdb = FakeTMDB()
     repository = FakeRepository(existing={"id": 42})
@@ -240,6 +265,24 @@ def test_research_endpoint_uses_gemini_and_tmdb_tools(monkeypatch, tmp_path):
         assert imported["imdbRating"] is None
         assert imported["userData"]["watched"] is True
         assert len(client.get("/api/movies").json()) == 1
+
+
+def test_file_discovery_then_explicit_add_preserves_identity_and_watch_history(tmp_path):
+    with TestClient(create_app(tmp_path / "catalog.db")) as client:
+        movies = client.app.state.movie_repository
+        tmdb = FakeTMDB()
+        librarian = MovieLibrarian(FakeBrain(), tmdb, movies)
+        importer = LibraryImportService(librarian=librarian, movies=movies, people_sync=Mock())
+        result = importer.run(["Drive My Car"], lambda _: None, lambda: False, mark_existing_watched=False)
+        movie_id = result["items"][0]["movie_id"]
+        assert movie_id is not None
+        shared = movies.get_movie(movie_id)
+        assert not shared["in_library"] and not shared["user_data"]["watched"]
+        draft = MovieLibrarian(FakeBrain(), FakeTMDB(), FakeRepository()).research_movies(["Drive My Car"])[0]
+        added = movies.import_draft(MovieDraftImportRequest(movie=draft.movie, sources=draft.sources))
+        assert added["id"] == movie_id and added["in_library"]
+        assert not added["user_data"]["watched"] and not added["has_personal_marks"]
+        assert added["availability"] == shared["availability"]
 
 
 def test_research_endpoint_requires_both_api_credentials(monkeypatch, tmp_path):

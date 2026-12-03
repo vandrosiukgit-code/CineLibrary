@@ -1,9 +1,14 @@
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import { CatalogControls, CatalogIcon, CatalogMenu, CatalogSortMenu } from './components/CatalogControls'
-import { compareMovies, initialFilters, matchesCatalog, savedSort, type CatalogSort } from './data/catalogFilters'
+import {
+  availabilityDescriptions, availabilityLabels, compareMovies, initialFilters, marksDescription,
+  marksLabels, matchesCatalog, savedSort, watchLabels, type CatalogSort,
+} from './data/catalogFilters'
 import { ExternalAPIDialog, TelegramDialog } from './components/ConnectionSettings'
+import { MovieDetailCard } from './components/MovieDetailCard'
+import { PersonFilmography } from './components/PersonFilmography'
 import { RecommendationResults } from './components/RecommendationResults'
 import {
   loadDownloadRequests,
@@ -20,7 +25,9 @@ import type {
   MovieUserDataUpdate,
 } from './data/movieCatalog'
 import {
+  loadFilmographyWork,
   loadPerson,
+  type FilmographyWork,
   type PersonFilmographyItem,
   type PersonRecord,
 } from './data/personApi'
@@ -49,6 +56,32 @@ import {
   getTypographyVariant,
 } from './components/TypographyPreview'
 
+const personDepartmentNames: Record<string, string> = {
+  Acting: 'Актёрское мастерство', Directing: 'Режиссура', Production: 'Продюсирование',
+  Writing: 'Сценарии', Camera: 'Операторская работа', Sound: 'Звук',
+}
+
+function formatPersonDate(value: string) {
+  const date = new Date(`${value}T00:00:00Z`)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString('ru-RU', {
+    dateStyle: 'long',
+    timeZone: 'UTC',
+  })
+}
+
+function formatPersonBirth(value: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return value
+  const birthday = new Date(`${value}T00:00:00Z`)
+  if (Number.isNaN(birthday.getTime()) || birthday.toISOString().slice(0, 10) !== value) return value
+  const today = new Date()
+  const beforeBirthday = today.getMonth() < birthday.getUTCMonth() || (
+    today.getMonth() === birthday.getUTCMonth() && today.getDate() < birthday.getUTCDate()
+  )
+  const age = today.getFullYear() - birthday.getUTCFullYear() - Number(beforeBirthday)
+  const unit = new Intl.PluralRules('ru').select(age)
+  return age < 0 ? formatPersonDate(value) : `${formatPersonDate(value)} · ${age} ${unit === 'one' ? 'год' : unit === 'few' ? 'года' : 'лет'}`
+}
+
 interface FilmographyPreview {
   title: string
   originalTitle: string
@@ -56,13 +89,11 @@ interface FilmographyPreview {
   poster: string | null
   genres: string[]
   rating: number | null
-  personalRating: number | null
   overview: string
-  role: string | null
   inLibrary: boolean
-  availability: AvailabilityStatus
+  availability: AvailabilityStatus | null
+  mediaType: FilmographyWork['mediaType']
   tmdbMovieId: number
-  localMovieId: number | null
   top: number | undefined
   bottom: number | undefined
   maxHeight: number
@@ -77,12 +108,6 @@ interface ConfiguratorSelection<Relation extends string> {
   id: string
   label: string
   relation: Relation
-}
-
-const availabilityLabels = {
-  available: 'На диске',
-  downloading: 'Загружается',
-  missing: 'Нет на диске',
 }
 
 const configuratorCards = [
@@ -120,6 +145,7 @@ function App() {
 
   const [knownMovies, setKnownMovies] = useState<MovieView[]>([])
   const [changingWatchId, setChangingWatchId] = useState<number | null>(null)
+  const [watchNotice, setWatchNotice] = useState<MovieView | null>(null)
   const [search, setSearch] = useState('')
   const [filters, setFilters] = useState(initialFilters)
   const [sort, setSort] = useState<CatalogSort>(savedSort)
@@ -134,6 +160,10 @@ function App() {
   const [personDetails, setPersonDetails] = useState<PersonRecord | null>(null)
   const [isPersonLoading, setIsPersonLoading] = useState(false)
   const [personError, setPersonError] = useState('')
+  const [personLoadAttempt, setPersonLoadAttempt] = useState(0)
+  const [biographyExpanded, setBiographyExpanded] = useState(false)
+  const longBiography = (personDetails?.biography.length ?? 0) > 300
+    || (personDetails?.biography.split('\n').length ?? 0) > 4
   const [tasteTags, setTasteTags] = useState<TasteTagDefinition[]>([])
   const [isMovieEditing, setIsMovieEditing] = useState(false)
   const [draftPersonalRating, setDraftPersonalRating] = useState<number | null>(null)
@@ -141,6 +171,13 @@ function App() {
   const [draftComment, setDraftComment] = useState('')
   const [filmographyPreview, setFilmographyPreview] =
     useState<FilmographyPreview | null>(null)
+  const [filmographyDetail, setFilmographyDetail] = useState<{
+    work: FilmographyWork
+    detailsUnavailable: boolean
+  } | null>(null)
+  const personDialogRef = useRef<HTMLDivElement>(null)
+  const filmographyCloseButtonRef = useRef<HTMLButtonElement>(null)
+  const filmographyReturnRef = useRef<{ row: HTMLButtonElement; scrollTop: number } | null>(null)
   const [requestedMovieIds, setRequestedMovieIds] = useState<Set<number>>(
     new Set(),
   )
@@ -323,6 +360,7 @@ function App() {
   }
 
   const openPerson = (person: MovieCredit) => {
+    setBiographyExpanded(false)
     setFilmographyPreview(null)
     setPersonDetails(null)
     setIsPersonLoading(person.personId !== null)
@@ -334,10 +372,25 @@ function App() {
     setSelectedPerson(person)
   }
 
+  const retryPerson = () => {
+    setPersonError('')
+    setIsPersonLoading(true)
+    setPersonLoadAttempt(attempt => attempt + 1)
+  }
+
+  const openFilmographyDetail = (row: HTMLButtonElement, work: FilmographyWork) => {
+    keepFilmographyPreviewOpen()
+    setFilmographyPreview(null)
+    filmographyReturnRef.current = {
+      row,
+      scrollTop: personDialogRef.current?.scrollTop ?? 0,
+    }
+    setFilmographyDetail({ work, detailsUnavailable: false })
+  }
+
   const showFilmographyPreview = (
     element: HTMLElement,
     credit: PersonFilmographyItem,
-    localMovie: MovieView | null,
   ) => {
     keepFilmographyPreviewOpen()
     const bounds = element.getBoundingClientRect()
@@ -350,19 +403,17 @@ function App() {
     const spaceBelow = window.innerHeight - bounds.bottom - 16
     const showAbove = spaceAbove >= 312 || spaceAbove >= spaceBelow
     setFilmographyPreview({
-      title: localMovie?.title ?? credit.title,
-      originalTitle: localMovie?.originalTitle ?? credit.originalTitle,
-      year: localMovie?.year ?? credit.releaseYear,
-      poster: localMovie?.poster ?? credit.posterUrl,
-      genres: localMovie?.genres ?? [],
-      rating: localMovie?.rating ?? credit.voteAverage,
-      personalRating: localMovie?.personalRating ?? null,
-      overview: localMovie?.overview ?? '',
-      role: credit.character || credit.job,
+      title: credit.title,
+      originalTitle: credit.originalTitle,
+      year: credit.releaseYear,
+      poster: credit.posterUrl,
+      genres: credit.genres,
+      rating: credit.voteAverage,
+      overview: credit.overview ?? '',
       inLibrary: credit.inLibrary,
-      availability: localMovie?.availability ?? credit.availability,
+      availability: credit.availability,
+      mediaType: credit.mediaType,
       tmdbMovieId: credit.tmdbMovieId,
-      localMovieId: localMovie?.id ?? null,
       top: showAbove ? undefined : bounds.bottom,
       bottom: showAbove ? window.innerHeight - bounds.top : undefined,
       maxHeight: showAbove ? spaceAbove : spaceBelow,
@@ -374,14 +425,16 @@ function App() {
   const hoverFilmographyItem = (
     element: HTMLElement,
     credit: PersonFilmographyItem,
-    localMovie: MovieView | null,
   ) => {
     keepFilmographyPreviewOpen()
     if (!filmographyPreview) {
-      showFilmographyPreview(element, credit, localMovie)
-    } else if (filmographyPreview.tmdbMovieId !== credit.tmdbMovieId) {
+      showFilmographyPreview(element, credit)
+    } else if (
+      filmographyPreview.tmdbMovieId !== credit.tmdbMovieId ||
+      filmographyPreview.mediaType !== credit.mediaType
+    ) {
       previewTimerRef.current = window.setTimeout(() => {
-        showFilmographyPreview(element, credit, localMovie)
+        showFilmographyPreview(element, credit)
       }, 240)
     }
   }
@@ -400,6 +453,95 @@ function App() {
       previewTimerRef.current = null
     }
   }
+
+  const previewWorkId = filmographyPreview?.tmdbMovieId
+  const previewMediaType = filmographyPreview?.mediaType
+  const previewNeedsDetails = filmographyPreview !== null && (
+    !filmographyPreview.overview || filmographyPreview.genres.length === 0
+  )
+
+  const filmographyDetailOpen = filmographyDetail !== null
+  const detailMediaType = filmographyDetail?.work.mediaType
+  const detailWorkId = filmographyDetail?.work.tmdbMovieId
+  const detailNeedsData = filmographyDetail !== null && (
+    !filmographyDetail.work.overview || filmographyDetail.work.genres.length === 0
+  )
+
+  useLayoutEffect(() => {
+    if (filmographyDetailOpen) {
+      filmographyCloseButtonRef.current?.focus()
+      return
+    }
+    const previous = filmographyReturnRef.current
+    if (previous && personDialogRef.current) {
+      personDialogRef.current.scrollTop = previous.scrollTop
+      previous.row.focus({ preventScroll: true })
+    }
+    filmographyReturnRef.current = null
+  }, [filmographyDetailOpen])
+
+  useEffect(() => {
+    if (!detailMediaType || detailWorkId === undefined || !detailNeedsData) return
+    const controller = new AbortController()
+    loadFilmographyWork(detailMediaType, detailWorkId, controller.signal)
+      .then((work) => {
+        if (controller.signal.aborted) return
+        setFilmographyDetail((current) => {
+          if (current?.work.tmdbMovieId !== work.tmdbMovieId || current.work.mediaType !== work.mediaType) {
+            return current
+          }
+          const row = current.work
+          return {
+            work: {
+              ...row,
+              overview: row.overview || work.overview,
+              genres: row.genres.length > 0 ? row.genres : work.genres,
+              posterUrl: row.posterUrl ?? work.posterUrl,
+              voteAverage: row.voteAverage ?? work.voteAverage,
+              releaseYear: row.releaseYear ?? work.releaseYear,
+            },
+            detailsUnavailable: false,
+          }
+        })
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setFilmographyDetail((current) => current && { ...current, detailsUnavailable: true })
+        }
+      })
+    return () => controller.abort()
+  }, [detailMediaType, detailNeedsData, detailWorkId])
+
+  useEffect(() => {
+    if (previewWorkId === undefined || !previewMediaType || !previewNeedsDetails) return
+    const controller = new AbortController()
+    const timeout = window.setTimeout(() => {
+      loadFilmographyWork(previewMediaType, previewWorkId, controller.signal)
+        .then((work) => {
+          if (controller.signal.aborted) return
+          setFilmographyPreview((preview) => {
+            if (preview?.tmdbMovieId !== work.tmdbMovieId || preview.mediaType !== work.mediaType) {
+              return preview
+            }
+            return {
+              ...preview,
+              genres: preview.genres.length > 0 ? preview.genres : work.genres,
+              overview: preview.overview || work.overview || '',
+              poster: preview.poster ?? work.posterUrl,
+              rating: preview.rating ?? work.voteAverage,
+              year: preview.year ?? work.releaseYear,
+            }
+          })
+        })
+        .catch(() => {
+          // Keep the filmography row's data when additional details are unavailable.
+        })
+    }, 500)
+    return () => {
+      window.clearTimeout(timeout)
+      controller.abort()
+    }
+  }, [previewMediaType, previewNeedsDetails, previewWorkId])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -572,7 +714,7 @@ function App() {
       })
 
     return () => controller.abort()
-  }, [selectedPerson])
+  }, [selectedPerson, personLoadAttempt])
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -582,6 +724,8 @@ function App() {
           menuToggle.current?.focus()
         } else if (enlargedImage) {
           setEnlargedImage(null)
+        } else if (filmographyDetailOpen) {
+          setFilmographyDetail(null)
         } else if (selectedPerson) {
           closePerson()
         } else if (isMovieEditing) {
@@ -609,13 +753,15 @@ function App() {
     selectedPerson,
     isMovieEditing,
     enlargedImage,
+    filmographyDetailOpen,
     isRecommendationOpen,
     isLibraryImportOpen,
     isMenuOpen,
   ])
 
-  const director = selectedMovie?.director ?? null
-  const actors = selectedMovie?.actors ?? []
+  const movieDownloadAction = selectedMovieTmdbId === null || selectedMovie?.availability === 'available'
+    ? 'hidden'
+    : requestingMovieId === null ? 'enabled' : 'disabled'
   const normalizedReferenceSearch = configuratorSearch
     .trim()
     .toLocaleLowerCase('ru')
@@ -848,7 +994,7 @@ function App() {
           : [...currentMovies, updatedMovie]
       })
       setError('')
-      return true
+      return updatedMovie
     } catch {
       setError(changes.watched === undefined
         ? 'Не удалось сохранить личные отметки.'
@@ -1119,7 +1265,15 @@ function App() {
               {!isLoading && <p aria-live="polite">Найдено: {movies.length} из {knownMovies.length}</p>}
             </div>
           </div>
-          <CatalogControls f={filters} change={setFilters} genres={knownGenres} search={search} setSearch={setSearch} sort={sort} setSort={setSort} />
+          <CatalogControls f={filters} change={(next) => { setWatchNotice(null); setFilters(next) }}
+            genres={knownGenres} search={search}
+            setSearch={(next) => { setWatchNotice(null); setSearch(next) }} sort={sort} setSort={setSort} />
+
+          <div className="catalog-watch-notice" role="status">
+            {watchNotice && filters.watch && watchNotice.watched !== (filters.watch === 'yes')
+              ? `«${watchNotice.title}» теперь в статусе «${watchLabels[watchNotice.watched ? 'yes' : 'no']}» и скрыт фильтром просмотра.`
+              : null}
+          </div>
 
           {error && <div className="library-message error-message">{error}</div>}
 
@@ -1161,20 +1315,28 @@ function App() {
                     {movie.year} · {movie.genre}
                   </p>
                   <div className="catalog-statuses">
-                    <span className={'disk-'+movie.availability}><CatalogIcon name="film"/>{availabilityLabels[movie.availability]}</span>
-                    <span className={movie.hasPersonalMarks ? 'personal-marks-present' : ''}><CatalogIcon name={movie.hasPersonalMarks ? 'marked' : 'empty'}/>{movie.hasPersonalMarks ? 'Отметки есть' : 'Нет отметок'}</span>
+                    <span className={'disk-' + movie.availability} title={availabilityDescriptions[movie.availability]}>
+                      <CatalogIcon name="film"/>{availabilityLabels[movie.availability]}
+                    </span>
+                    <span className={movie.hasPersonalMarks ? 'personal-marks-present' : undefined} title={marksDescription}>
+                      <CatalogIcon name={movie.hasPersonalMarks ? 'marked' : 'empty'}/>{marksLabels[movie.hasPersonalMarks ? 'yes' : 'no']}
+                    </span>
                   </div>
                   <div className="catalog-actions">
-                  <button type="button" className="watch-status-button"
+                  <button type="button" className={movie.watched ? 'watch-status-button' : 'watch-status-button watch-wanted'}
                     aria-label={`${movie.title}: ${movie.watched ? 'отметить «Хочу посмотреть»' : 'отметить «Посмотрел»'}`}
                     disabled={changingWatchId !== null}
                     onClick={async () => {
                       setChangingWatchId(movie.id)
-                      try { await applyUserData(movie, { watched: !movie.watched }) }
+                      setWatchNotice(null)
+                      try {
+                        const saved = await applyUserData(movie, { watched: !movie.watched })
+                        if (saved) setWatchNotice(saved)
+                      }
                       finally { setChangingWatchId(null) }
                     }}>
                     <CatalogIcon name={movie.watched ? 'eye' : 'bookmark'}/>
-                    {changingWatchId === movie.id ? 'Сохраняем…' : movie.watched ? 'Посмотрел' : 'Хочу посмотреть'}
+                    <span>{changingWatchId === movie.id ? 'Сохраняем…' : watchLabels[movie.watched ? 'yes' : 'no']}</span>
                   </button>
                     <CatalogMenu label={'Действия: '+movie.title} value="⋮">{close =>
                       <button className="catalog-delete" disabled={changingWatchId !== null} onClick={async () => {
@@ -1769,398 +1931,51 @@ function App() {
       )}
 
       {selectedMovie && (
-        <div
-          className="movie-modal-overlay"
-          onClick={closeMovie}
-        >
-          <div
-            className="movie-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Информация о фильме ${selectedMovie.title}`}
-            onClick={(event) => event.stopPropagation()}
-          >
-            <button
-              ref={movieCloseButtonRef}
-              className="movie-modal-close"
-              onClick={closeMovie}
-              aria-label="Закрыть карточку"
-            >
-              ×
-            </button>
-
-            <div className="movie-modal-top">
-              <div className="movie-modal-poster-wrap">
-                {selectedMovie.poster ? (
-                  <button
-                    type="button"
-                    className="image-zoom-button"
-                    onClick={() =>
-                      setEnlargedImage({
-                        src: selectedMovie.poster as string,
-                        alt: selectedMovie.title,
-                      })
-                    }
-                    aria-label={`Увеличить постер фильма ${selectedMovie.title}`}
-                  >
-                    <img
-                      className="movie-modal-poster"
-                      src={selectedMovie.poster}
-                      alt={selectedMovie.title}
-                    />
-                  </button>
-                ) : (
-                  <div className="movie-modal-poster movie-modal-poster-fallback">
-                    Постер отсутствует
-                  </div>
-                )}
-              </div>
-
-              <div className="movie-modal-summary">
-                <div className="eyebrow">
-                  ИНФОРМАЦИЯ О ФИЛЬМЕ
-                </div>
-
-                <h2>{selectedMovie.title}</h2>
-
-                {selectedMovie.originalTitle && (
-                  <p className="movie-original-title">
-                    {selectedMovie.originalTitle}
-                  </p>
-                )}
-
-                <div className="movie-modal-meta">
-                  <span>{selectedMovie.year}</span>
-                  <span className="meta-separator">•</span>
-                  <span>
-                    {(selectedMovie.genres.length > 0
-                      ? selectedMovie.genres
-                      : [selectedMovie.genre]
-                    ).join(', ')}
-                  </span>
-                </div>
-
-                {selectedMovie.rating !== null && (
-                  <div className="movie-modal-rating">
-                    <span className="movie-modal-rating-star">★</span>
-                    <strong>{selectedMovie.rating.toFixed(1)}</strong>
-                    <small>IMDb</small>
-                  </div>
-                )}
-
-                <div className="movie-modal-statuses">
-                  {selectedMovie.id > 0 && <div
-                    className={`movie-modal-status status-${selectedMovie.availability}`}
-                  >
-                    <span className="availability-dot" />
-                    {availabilityLabels[selectedMovie.availability]}
-                  </div>}
-
-                  {selectedMovie.inLibrary && (
-                    <span className="modal-flag watched-flag">
-                      {selectedMovie.watched ? 'Посмотрел' : 'Хочу посмотреть'}
-                    </span>
-                  )}
-
-                  {selectedMovie.inLibrary && (
-                    <span className="modal-flag">
-                      {selectedMovie.hasPersonalMarks ? 'Отметки есть' : 'Нет отметок'}
-                    </span>
-                  )}
-
-                  {selectedMovie.isNew && (
-                    <span className="modal-flag new-flag">
-                      NEW
-                    </span>
-                  )}
-                </div>
-                {selectedMovie.availability !== 'available' && selectedMovieTmdbId !== null && (
-                  <div className="movie-modal-download">
-                    <button
-                      type="button"
-                      className="movie-download-button"
-                      disabled={requestingMovieId !== null}
-                      onClick={() => submitDownloadRequest(selectedMovieTmdbId)}
-                    >
-                      {requestingMovieId === selectedMovieTmdbId
-                        ? 'Отправляем…'
-                        : 'Запросить загрузку'}
-                    </button>
-                    {failedDownloadMovieId === selectedMovieTmdbId && (
-                      <span className="movie-download-error" role="alert">
-                        Не удалось отправить запрос на загрузку. Попробуйте ещё раз.
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="movie-modal-body">
-              <section className="movie-modal-section movie-description">
-                <h3>О фильме</h3>
-                <p>
-                  {selectedMovie.overview || 'Описание пока отсутствует.'}
-                </p>
-              </section>
-
-              <div className="movie-modal-people">
-                <section className="movie-modal-section">
-                  <h3>Режиссёр</h3>
-
-                  {director ? (
-                    <button
-                      type="button"
-                      className="movie-person-link"
-                      onClick={() => openPerson(director)}
-                    >
-                      {director.displayName}
-                    </button>
-                  ) : (
-                    <p>Информация о режиссёре отсутствует.</p>
-                  )}
-                </section>
-
-                <section className="movie-modal-section">
-                  <h3>В ролях</h3>
-
-                  {actors.length > 0 ? (
-                    <div className="movie-people-list">
-                      {actors.map((actor) => (
-                        <button
-                          type="button"
-                          className="movie-person-link"
-                          key={actor.id}
-                          onClick={() => openPerson(actor)}
-                        >
-                          {actor.displayName}
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <p>Информация об актёрах отсутствует.</p>
-                  )}
-                </section>
-              </div>
-
-              <section className="movie-modal-section personal-section">
-                <div className="personal-section-header">
-                  <h3>Мои впечатления</h3>
-                  {!isMovieEditing && (
-                    <button type="button" onClick={startMovieEditing}>
-                      Редактировать
-                    </button>
-                  )}
-                </div>
-
-                {!isMovieEditing ? (
-                  <div className="personal-view">
-                    <div className="personal-rating-block">
-                      <span>Моя оценка</span>
-                      <div
-                        className="star-rating star-rating-static"
-                        aria-label={
-                          selectedMovie.personalRating === null
-                            ? 'Без оценки'
-                            : `${selectedMovie.personalRating} из 5`
-                        }
-                      >
-                        {[1, 2, 3, 4, 5].map((rating) => (
-                          <span
-                            className={
-                              selectedMovie.personalRating !== null &&
-                              rating <= selectedMovie.personalRating
-                                ? 'star is-active'
-                                : 'star'
-                            }
-                            aria-hidden="true"
-                            key={rating}
-                          >
-                            ★
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="taste-feedback-header">
-                      <span>Теги впечатлений</span>
-                    </div>
-                    {selectedMovie.feedbackTags.length > 0 ? (
-                      <div className="movie-detail-tags">
-                        {selectedMovie.feedbackTags.map((tag) => (
-                          <span className="movie-detail-tag" key={tag}>{tag}</span>
-                        ))}
-                      </div>
-                    ) : (
-                      <p>Впечатления пока не добавлены.</p>
-                    )}
-
-                    <div className="movie-comment">
-                      <span>Мой комментарий</span>
-                      <p>{selectedMovie.comment || 'Комментарий пока не добавлен.'}</p>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="taste-tag-editor">
-                    <div className="rating-editor">
-                      <span>Моя оценка</span>
-                      <div className="star-rating" role="group" aria-label="Моя оценка">
-                        {[1, 2, 3, 4, 5].map((rating) => (
-                          <button
-                            type="button"
-                            className={
-                              draftPersonalRating !== null && rating <= draftPersonalRating
-                                ? 'star is-active'
-                                : 'star'
-                            }
-                            aria-label={`Поставить ${rating} из 5`}
-                            aria-pressed={draftPersonalRating === rating}
-                            key={rating}
-                            onClick={() => setDraftPersonalRating(rating)}
-                          >
-                            ★
-                          </button>
-                        ))}
-                      </div>
-                      {draftPersonalRating !== null && (
-                        <button
-                          type="button"
-                          className="rating-clear"
-                          onClick={() => setDraftPersonalRating(null)}
-                        >
-                          Сбросить оценку
-                        </button>
-                      )}
-                    </div>
-
-                    <p>
-                      Выберите несколько точных впечатлений — заполнять все группы
-                      необязательно.
-                    </p>
-
-                    {[
-                      ['viewing', 'Как смотрелось'],
-                      ['emotion', 'Что почувствовали'],
-                    ].map(([category, title]) => (
-                      <div className="taste-tag-group" key={category}>
-                        <h4>{title}</h4>
-                        <div className="taste-tag-options">
-                          {tasteTags
-                            .filter((tag) => tag.category === category)
-                            .map((tag) => (
-                              <button
-                                type="button"
-                                className={
-                                  draftTagCodes.includes(tag.code)
-                                    ? 'taste-tag-option is-selected'
-                                    : 'taste-tag-option'
-                                }
-                                aria-pressed={draftTagCodes.includes(tag.code)}
-                                key={tag.code}
-                                onClick={() => toggleTasteTag(tag)}
-                              >
-                                {tag.label}
-                              </button>
-                            ))}
-                        </div>
-                      </div>
-                    ))}
-
-                    <details className="taste-aspects">
-                      <summary>Что именно понравилось или не понравилось?</summary>
-                      {[
-                        ['strength', 'Понравилось'],
-                        ['weakness', 'Не понравилось'],
-                      ].map(([category, title]) => (
-                        <div className="taste-tag-group" key={category}>
-                          <h4>{title}</h4>
-                          <div className="taste-tag-options">
-                            {tasteTags
-                              .filter((tag) => tag.category === category)
-                              .map((tag) => (
-                                <button
-                                  type="button"
-                                  className={
-                                    draftTagCodes.includes(tag.code)
-                                      ? 'taste-tag-option is-selected'
-                                      : 'taste-tag-option'
-                                  }
-                                  aria-pressed={draftTagCodes.includes(tag.code)}
-                                  key={tag.code}
-                                  onClick={() => toggleTasteTag(tag)}
-                                >
-                                  {tag.label.split(' — ')[0]}
-                                </button>
-                              ))}
-                          </div>
-                        </div>
-                      ))}
-                    </details>
-
-                    <div className="taste-tag-group">
-                      <h4>Итог</h4>
-                      <div className="taste-tag-options">
-                        {tasteTags
-                          .filter((tag) => tag.category === 'outcome')
-                          .map((tag) => (
-                            <button
-                              type="button"
-                              className={
-                                draftTagCodes.includes(tag.code)
-                                  ? 'taste-tag-option is-selected'
-                                  : 'taste-tag-option'
-                              }
-                              aria-pressed={draftTagCodes.includes(tag.code)}
-                              key={tag.code}
-                              onClick={() => toggleTasteTag(tag)}
-                            >
-                              {tag.label}
-                            </button>
-                          ))}
-                      </div>
-                    </div>
-
-                    <label className="comment-editor">
-                      <span>Мой комментарий</span>
-                      <textarea
-                        value={draftComment}
-                        maxLength={4000}
-                        rows={5}
-                        onChange={(event) => setDraftComment(event.target.value)}
-                        placeholder="Что хочется запомнить об этом фильме?"
-                      />
-                    </label>
-
-                    <div className="taste-tag-editor-actions">
-                      <button
-                        type="button"
-                        className="taste-tag-save"
-                        onClick={saveMovieEditing}
-                      >
-                        Сохранить
-                      </button>
-                      <button
-                        type="button"
-                        onClick={cancelMovieEditing}
-                      >
-                        Отмена
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </section>
-            </div>
-          </div>
-        </div>
+        <MovieDetailCard
+          profile="catalog"
+          hidden={filmographyDetailOpen}
+          movie={selectedMovie}
+          config={{
+            availabilityLabel: selectedMovie.id > 0
+              ? availabilityLabels[selectedMovie.availability]
+              : null,
+            showPersonalImpressions: selectedMovie.inLibrary,
+            requestDownload: movieDownloadAction,
+          }}
+          actions={{
+            onClose: closeMovie,
+            onEnlargePoster: (src, alt) => setEnlargedImage({ src, alt }),
+            onOpenPerson: openPerson,
+            onRequestDownload: submitDownloadRequest,
+          }}
+          closeButtonRef={movieCloseButtonRef}
+          downloadPending={selectedMovieTmdbId !== null && requestingMovieId === selectedMovieTmdbId}
+          downloadFailed={selectedMovieTmdbId !== null && failedDownloadMovieId === selectedMovieTmdbId}
+          editor={{
+            isMovieEditing,
+            draftPersonalRating,
+            draftTagCodes,
+            draftComment,
+            tasteTags,
+            startMovieEditing,
+            cancelMovieEditing,
+            saveMovieEditing,
+            setDraftPersonalRating,
+            toggleTasteTag,
+            setDraftComment,
+          }}
+        />
       )}
 
       {selectedPerson && (
         <div
           className="person-modal-overlay"
+          hidden={filmographyDetailOpen}
           onClick={closePerson}
         >
           <div
             className="person-modal"
+            ref={personDialogRef}
             role="dialog"
             aria-modal="true"
             aria-label={
@@ -2185,6 +2000,9 @@ function App() {
             {personError && (
               <p className="person-modal-message person-modal-error">
                 {personError}
+                {selectedPerson.personId !== null && (
+                  <button type="button" className="catalog-reset" onClick={retryPerson}>Повторить</button>
+                )}
               </p>
             )}
 
@@ -2216,116 +2034,61 @@ function App() {
                   )}
 
                   <div className="person-modal-summary">
-                    <div className="eyebrow">КАРТОЧКА ЧЕЛОВЕКА</div>
                     <h2>{personDetails.displayName}</h2>
                     {personDetails.displayName !== personDetails.name && (
                       <p className="person-original-name">{personDetails.name}</p>
                     )}
                     {personDetails.knownForDepartment && (
-                      <p>{personDetails.knownForDepartment}</p>
+                      <p>{personDepartmentNames[personDetails.knownForDepartment] ?? personDetails.knownForDepartment}</p>
                     )}
-                    {(personDetails.birthday || personDetails.deathday) && (
+                    {personDetails.birthday && (
                       <p>
-                        {personDetails.birthday || 'Дата рождения неизвестна'}
                         {personDetails.deathday
-                          ? ` — ${personDetails.deathday}`
-                          : ''}
+                          ? `${formatPersonDate(personDetails.birthday)} — ${formatPersonDate(personDetails.deathday)}`
+                          : formatPersonBirth(personDetails.birthday)}
                       </p>
                     )}
-                    {personDetails.placeOfBirth && (
-                      <p>{personDetails.placeOfBirth}</p>
+                    {!personDetails.birthday && personDetails.deathday && (
+                      <p>{formatPersonDate(personDetails.deathday)}</p>
                     )}
-                    <small>
-                      Обновлено:{' '}
-                      {new Date(personDetails.lastRefreshedAt).toLocaleDateString(
-                        'ru-RU',
-                      )}
-                    </small>
+                    {personDetails.placeOfBirth && <p>{personDetails.placeOfBirth}</p>}
+                    {personDetails.biography && (
+                      <div className="person-biography">
+                        <p className={!biographyExpanded && longBiography ? 'person-biography-clamped' : undefined}>
+                          {personDetails.biography}
+                        </p>
+                        {longBiography && (
+                          <button type="button" className="catalog-reset" aria-expanded={biographyExpanded}
+                            onClick={() => setBiographyExpanded(expanded => !expanded)}>
+                            {biographyExpanded ? 'Свернуть' : 'Читать биографию полностью'}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                {personDetails.biography && (
-                  <section className="person-modal-section">
-                    <h3>Биография</h3>
-                    <p>{personDetails.biography}</p>
-                  </section>
-                )}
-
                 <section className="person-modal-section">
                   <h3>Фильмография</h3>
-                  <div className="person-filmography">
-                    {personDetails.filmography.map((credit, index) => {
-                      const localMovie = credit.localMovieId
-                        ? knownMovies.find(
-                            (movie) => movie.id === credit.localMovieId,
-                          )
-                        : null
-                      const content = (
-                        <>
-                          {credit.posterUrl ? (
-                            <img src={credit.posterUrl} alt="" />
-                          ) : (
-                            <div className="filmography-poster-fallback">Нет постера</div>
-                          )}
-                          <span className="filmography-info">
-                            <strong>{credit.title}</strong>
-                            <small>
-                              {credit.releaseYear || 'Год неизвестен'}
-                              {(credit.character || credit.job) &&
-                                ` · ${credit.character || credit.job}`}
-                            </small>
-                            {credit.inLibrary && <em>В моей библиотеке</em>}
-                          </span>
-                        </>
-                      )
-
-                      return localMovie ? (
-                        <button
-                          type="button"
-                          className="filmography-item filmography-item-link"
-                          key={`${credit.tmdbMovieId}-${index}`}
-                          onMouseEnter={(event) =>
-                            hoverFilmographyItem(
-                              event.currentTarget,
-                              credit,
-                              localMovie,
-                            )
-                          }
-                          onMouseLeave={scheduleFilmographyPreviewClose}
-                          onFocus={(event) =>
-                            showFilmographyPreview(
-                              event.currentTarget,
-                              credit,
-                              localMovie,
-                            )
-                          }
-                          onBlur={scheduleFilmographyPreviewClose}
-                          onClick={() => {
-                            setFilmographyPreview(null)
-                            closePerson()
-                            setIsMovieEditing(false)
-                            setDraftPersonalRating(null)
-                            setDraftTagCodes([])
-                            setDraftComment('')
-                            setSelectedMovie(localMovie)
-                          }}
-                        >
-                          {content}
-                        </button>
-                      ) : (
-                        <div
-                          className="filmography-item"
-                          key={`${credit.tmdbMovieId}-${index}`}
-                          onMouseEnter={(event) =>
-                            hoverFilmographyItem(event.currentTarget, credit, null)
-                          }
-                          onMouseLeave={scheduleFilmographyPreviewClose}
-                        >
-                          {content}
-                        </div>
-                      )
-                    })}
-                  </div>
+                  {personDetails.filmographyUnavailable ? (
+                    <div className="person-modal-error" role="status">
+                      Не удалось загрузить фильмографию.
+                      <button type="button" className="catalog-reset" disabled={isPersonLoading} onClick={retryPerson}>
+                        Повторить
+                      </button>
+                    </div>
+                  ) : (
+                    <PersonFilmography
+                      key={personDetails.id}
+                      items={personDetails.filmography}
+                      onEnterRow={hoverFilmographyItem}
+                      onFocusRow={(row, credit) => {
+                        if (!filmographyReturnRef.current) showFilmographyPreview(row, credit)
+                      }}
+                      onLeaveRow={scheduleFilmographyPreviewClose}
+                      onOpenRow={openFilmographyDetail}
+                    />
+                  )}
                 </section>
               </>
             )}
@@ -2333,7 +2096,20 @@ function App() {
         </div>
       )}
 
-      {filmographyPreview && (
+      {filmographyDetail && (
+        <MovieDetailCard
+          profile="filmography"
+          work={filmographyDetail.work}
+          detailsUnavailable={filmographyDetail.detailsUnavailable}
+          closeButtonRef={filmographyCloseButtonRef}
+          actions={{
+            onClose: () => setFilmographyDetail(null),
+            onEnlargePoster: (src, alt) => setEnlargedImage({ src, alt }),
+          }}
+        />
+      )}
+
+      {!filmographyDetailOpen && filmographyPreview && (
         <div
           className="filmography-movie-preview"
           style={{
@@ -2380,19 +2156,15 @@ function App() {
               {filmographyPreview.year || 'Год неизвестен'}
               {filmographyPreview.genres.length > 0 &&
                 ` · ${filmographyPreview.genres.join(', ')}`}
-              {filmographyPreview.role && ` · ${filmographyPreview.role}`}
             </span>
             <span className="filmography-preview-ratings">
               {filmographyPreview.rating !== null && (
                 <em>TMDB {filmographyPreview.rating.toFixed(1)}</em>
               )}
-              {filmographyPreview.personalRating !== null && (
-                <em>Моя оценка ★ {filmographyPreview.personalRating}</em>
-              )}
             </span>
             <span className="filmography-preview-overview">
               {filmographyPreview.overview ||
-                'Сокращённая запись фильмографии из TMDB.'}
+                'Описание отсутствует.'}
             </span>
             <span className="filmography-preview-footer">
               <span
@@ -2406,20 +2178,17 @@ function App() {
                   ? 'В моей библиотеке'
                   : 'Данные TMDB'}
               </span>
-              {filmographyPreview.availability === 'missing' &&
-                !requestedMovieIds.has(filmographyPreview.tmdbMovieId) && (
+              {(filmographyPreview.availability === 'missing' || filmographyPreview.availability === null) &&
+                (filmographyPreview.mediaType === 'tv' || !requestedMovieIds.has(filmographyPreview.tmdbMovieId)) && (
                 <button
                   type="button"
                   className="movie-download-button"
-                  disabled={requestingMovieId !== null}
-                  onClick={() => submitDownloadRequest(filmographyPreview.tmdbMovieId)}
+                  disabled
                 >
-                  {requestingMovieId === filmographyPreview.tmdbMovieId
-                    ? 'Отправляем…'
-                    : 'Запросить загрузку'}
+                  Запросить загрузку
                 </button>
               )}
-              {requestedMovieIds.has(filmographyPreview.tmdbMovieId) && (
+              {filmographyPreview.mediaType === 'movie' && requestedMovieIds.has(filmographyPreview.tmdbMovieId) && (
                 <span className="movie-download-requested">
                   Запрос отправлен
                 </span>
@@ -2430,11 +2199,6 @@ function App() {
                 </span>
               )}
             </span>
-            {failedDownloadMovieId === filmographyPreview.tmdbMovieId && (
-              <span className="movie-download-error" role="alert">
-                Не удалось отправить запрос на загрузку. Попробуйте ещё раз.
-              </span>
-            )}
           </span>
         </div>
       )}

@@ -7,6 +7,8 @@ from app.database import MovieDatabase
 from app.schemas.movies import MovieDraftImportRequest
 
 
+LOCAL_LIBRARY_OWNER_ID = 1
+
 MOVIE_AVAILABILITY_SQL = """(
     SELECT CASE
         WHEN SUM(mf.status = 'available') > 0 THEN 'available'
@@ -33,6 +35,7 @@ class MovieRepository:
         *,
         search: str | None = None,
         watched: bool | None = None,
+        personal_library: bool = False,
         in_wishlist: bool | None = None,
         availability: str | None = None,
         genre: str | None = None,
@@ -46,6 +49,9 @@ class MovieRepository:
         clauses: list[str] = []
         parameters: list[Any] = []
 
+        if personal_library:
+            clauses.append("ud.library_owner_id = ?")
+            parameters.append(LOCAL_LIBRARY_OWNER_ID)
         if search:
             clauses.append(
                 "(CASEFOLD(m.title) LIKE ? OR CASEFOLD(m.original_title) LIKE ? "
@@ -122,13 +128,31 @@ class MovieRepository:
             rows = connection.execute(query, parameters).fetchall()
             return [self._get_movie(connection, row["id"]) for row in rows]
 
+    def remove_from_library(self, movie_id: int) -> bool:
+        with self.database.connect() as connection:
+            removed = connection.execute(
+                """UPDATE movie_user_data SET library_owner_id = NULL, watched = 0,
+                   in_wishlist = 0, personal_rating = NULL, comment = '', updated_at = CURRENT_TIMESTAMP
+                   WHERE movie_id = ? AND library_owner_id = ?""", (movie_id, LOCAL_LIBRARY_OWNER_ID),
+            ).rowcount
+            if removed:
+                connection.execute("DELETE FROM movie_tags WHERE movie_id = ?", (movie_id,))
+            return bool(removed)
+
     def get_movie(self, movie_id: int) -> dict[str, Any] | None:
         with self.database.connect() as connection:
             return self._get_movie(connection, movie_id)
 
-    def list_genres(self, *, watched: bool | None = None) -> list[str]:
-        where = "WHERE ud.watched = ?" if watched is not None else ""
-        parameters = (int(watched),) if watched is not None else ()
+    def list_genres(self, *, watched: bool | None = None, personal_library: bool = False) -> list[str]:
+        clauses = []
+        parameters = []
+        if personal_library:
+            clauses.append("ud.library_owner_id = ?")
+            parameters.append(LOCAL_LIBRARY_OWNER_ID)
+        if watched is not None:
+            clauses.append("ud.watched = ?")
+            parameters.append(int(watched))
+        where = "WHERE " + " AND ".join(clauses) if clauses else ""
         with self.database.connect() as connection:
             rows = connection.execute(
                 f"""
@@ -264,14 +288,28 @@ class MovieRepository:
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def import_draft(self, payload: MovieDraftImportRequest) -> dict[str, Any]:
+    def import_draft(self, payload: MovieDraftImportRequest, *, personal_library: bool = True) -> dict[str, Any]:
         movie = payload.movie
         with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             duplicate = connection.execute(
-                "SELECT id FROM movies WHERE tmdb_id = ? OR imdb_id = ?",
+                "SELECT id, tmdb_id, imdb_id FROM movies WHERE tmdb_id = ? OR imdb_id = ?",
                 (movie.tmdb_id, movie.imdb_id),
             ).fetchone()
             if duplicate:
+                if (personal_library and duplicate["tmdb_id"] == movie.tmdb_id
+                        and (not duplicate["imdb_id"] or not movie.imdb_id or duplicate["imdb_id"] == movie.imdb_id)):
+                    attached = connection.execute(
+                        """UPDATE movie_user_data SET library_owner_id = ?, watched = ?,
+                           personal_rating = COALESCE(?, personal_rating),
+                           comment = CASE WHEN ? <> '' THEN ? ELSE comment END,
+                           in_wishlist = ?, updated_at = CURRENT_TIMESTAMP
+                           WHERE movie_id = ? AND library_owner_id IS NULL""",
+                        (LOCAL_LIBRARY_OWNER_ID, int(payload.watched), payload.personal_rating,
+                         payload.comment, payload.comment, int(payload.in_wishlist), duplicate["id"]),
+                    )
+                    if attached.rowcount:
+                        return self._get_movie(connection, duplicate["id"])
                 raise MovieAlreadyExistsError("Movie already exists")
 
             cursor = connection.execute(
@@ -369,8 +407,8 @@ class MovieRepository:
             connection.execute(
                 """
                 INSERT INTO movie_user_data (
-                    movie_id, watched, personal_rating, comment, in_wishlist
-                ) VALUES (?, ?, ?, ?, ?)
+                    movie_id, watched, personal_rating, comment, in_wishlist, library_owner_id
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
                     movie_id,
@@ -378,6 +416,7 @@ class MovieRepository:
                     payload.personal_rating,
                     payload.comment,
                     int(payload.in_wishlist),
+                    LOCAL_LIBRARY_OWNER_ID if personal_library else None,
                 ),
             )
             connection.execute(
@@ -398,6 +437,11 @@ class MovieRepository:
         assignments: list[str] = []
         parameters: list[Any] = []
         tag_codes = changes.get("tag_codes")
+        if (changes.get("watched") is not None or changes.get("in_wishlist")
+                or changes.get("personal_rating") is not None or (changes.get("comment") or "").strip()
+                or tag_codes):
+            assignments.append("library_owner_id = ?")
+            parameters.append(LOCAL_LIBRARY_OWNER_ID)
 
         for field, value in changes.items():
             column = column_map.get(field)
@@ -468,7 +512,7 @@ class MovieRepository:
     ) -> dict[str, Any] | None:
         movie = connection.execute(
             f"""
-            SELECT m.*, ud.watched, ud.personal_rating, ud.comment, ud.in_wishlist,
+            SELECT m.*, ud.watched, ud.personal_rating, ud.comment, ud.in_wishlist, ud.library_owner_id,
                    {MOVIE_AVAILABILITY_SQL} AS availability
             FROM movies m
             JOIN movie_user_data ud ON ud.movie_id = m.id
@@ -524,6 +568,10 @@ class MovieRepository:
         ).fetchall()
 
         result = dict(movie)
+        result["in_library"] = movie["library_owner_id"] == LOCAL_LIBRARY_OWNER_ID
+        result["has_personal_marks"] = bool(
+            movie["personal_rating"] is not None or movie["comment"].strip() or tags
+        )
         result["genres"] = [dict(row) for row in genres]
         result["credits"] = [dict(row) for row in credits]
         result["production_companies"] = [row["company_name"] for row in companies]

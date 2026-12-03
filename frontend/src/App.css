@@ -2692,14 +2692,19 @@
   backdrop-filter: blur(5px);
 }
 
+.movie-modal-overlay[hidden],
+.person-modal-overlay[hidden] {
+  display: none;
+}
+
 .person-modal {
   position: relative;
   width: 100%;
-  max-width: 920px;
-  max-height: calc(100dvh - 48px);
+  max-width: 1160px;
+  max-height: 92dvh;
   overflow-x: hidden;
   overflow-y: auto;
-  padding: 28px;
+  padding: 24px;
   border: 1px solid #414450;
   border-radius: 14px;
   background: #191c24;
@@ -2712,7 +2717,7 @@
 .person-modal h2 {
   margin: 0 45px 8px 0;
   font-family: 'Manrope', sans-serif;
-  font-size: 36px;
+  font-size: 32px;
   line-height: 1.2;
   overflow-wrap: anywhere;
 }
@@ -2747,11 +2752,6 @@
   padding: 8px 42px 0 0;
 }
 
-.person-modal-summary .eyebrow {
-  margin-bottom: 10px;
-  font-size: 12px;
-}
-
 .person-modal-summary p,
 .person-original-name {
   margin: 5px 0 0;
@@ -2760,12 +2760,21 @@
   line-height: 1.55;
 }
 
-.person-modal-summary small {
-  display: block;
-  margin-top: 18px;
-  color: #858ea1;
-  font-size: 15px;
-  line-height: 1.5;
+.person-biography {
+  margin-top: 12px;
+}
+
+.person-biography p {
+  font-size: 16px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.person-biography-clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
 }
 
 .person-modal-section {
@@ -2800,19 +2809,71 @@
   color: #e78b8b;
 }
 
+.filmography-toolbar {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  margin-bottom: 12px;
+  padding: 10px 0;
+  background: #191c24;
+  border-bottom: 1px solid #303541;
+}
+
+.filmography-search-row,
+.filmography-filters,
+.filmography-pagination {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.filmography-search-row {
+  margin-bottom: 8px;
+}
+
+.filmography-search-row input {
+  flex: 1 1 12rem;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid #414450;
+  border-radius: 8px;
+  background: #20242d;
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.filmography-filters .catalog-field {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.filmography-search-row span,
+.filmography-pagination span {
+  color: #a9b1c3;
+  font-size: 14px;
+}
+
+.filmography-pagination {
+  justify-content: center;
+  margin-top: 16px;
+}
+
 .person-filmography {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: 12px;
 }
 
 .filmography-item {
   display: grid;
-  grid-template-columns: 54px minmax(0, 1fr);
+  grid-template-columns: 80px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px;
   min-width: 0;
-  min-height: 81px;
-  padding: 0;
-  overflow: hidden;
+  min-height: 136px;
+  padding: 7px;
+  scroll-margin-top: 132px;
   border: 1px solid #303541;
   border-radius: 8px;
   background: #20242d;
@@ -2822,8 +2883,9 @@
 
 .filmography-item > img,
 .filmography-item > .filmography-poster-fallback {
-  width: 54px;
-  height: 81px;
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  border-radius: 4px;
   object-fit: cover;
   background: #111319;
 }
@@ -2833,7 +2895,7 @@
   align-items: center;
   padding: 5px;
   color: #7f8798;
-  font-size: 11px;
+  font-size: 14px;
   text-align: center;
 }
 
@@ -2843,7 +2905,8 @@
   flex-direction: column;
   justify-content: center;
   gap: 5px;
-  padding: 10px 12px;
+  padding: 2px 0;
+  overflow-wrap: anywhere;
 }
 
 .filmography-info strong {
@@ -2857,11 +2920,24 @@
   line-height: 1.45;
 }
 
-.filmography-info em {
-  color: #83c59e;
-  font-size: 14px;
-  font-style: normal;
+.filmography-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #55ba88;
+}
+
+.filmography-row-rating {
+  color: #cda263;
+  font-size: 20px;
   font-weight: 600;
+}
+
+.filmography-row-arrow {
+  align-self: center;
+  padding-right: 3px;
+  color: #a9b1c3;
+  font-size: 22px;
 }
 
 .filmography-item-link {
@@ -3666,11 +3742,27 @@
   }
 
   .person-modal-hero {
-    grid-template-columns: 1fr;
+    grid-template-columns: 82px minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .person-profile-photo {
+    width: 82px;
   }
 
   .person-modal-summary {
     padding: 0;
+  }
+
+  .filmography-item {
+    grid-template-columns: 62px minmax(0, 1fr) auto;
+    min-height: 109px;
+    scroll-margin-top: 168px;
+  }
+
+  .filmography-filters .catalog-trigger {
+    min-height: 32px;
+    padding: 5px 8px;
   }
 }
 

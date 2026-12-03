@@ -168,7 +168,7 @@ class MovieLibraryImportResult(StrictModel):
 
 
 class MovieLibraryCandidateImportRequest(StrictModel):
-    tmdb_ids: list[int] = Field(alias="tmdbIds", min_length=1, max_length=20)
+    tmdb_ids: list[int] = Field(alias="tmdbIds", min_length=1)
 
 
 class MovieLibraryImportJobLog(StrictModel):

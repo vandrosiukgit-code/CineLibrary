@@ -22,7 +22,7 @@ class FakeTMDB:
             "crew": [],
         }
 
-    def get_person_bundle(self, person_id):
+    def get_person_profile(self, person_id):
         assert person_id == 200
         self.person_calls += 1
         return {
@@ -109,6 +109,7 @@ def test_people_sync_creates_card_links_movie_and_skips_fresh_profile(tmp_path):
             "SELECT person_id, character FROM movie_credits WHERE movie_id = ?",
             (movie_id,),
         ).fetchone()
+        assert connection.execute("SELECT count(*) FROM person_filmography").fetchone()[0] == 0
     assert credit["person_id"] is not None
     assert credit["character"] == "Hero"
 
@@ -116,4 +117,3 @@ def test_people_sync_creates_card_links_movie_and_skips_fresh_profile(tmp_path):
     assert person["name"] == "Test Actor"
     assert person["profile_url"].endswith("/profile.jpg")
     assert person["last_refreshed_at"]
-    assert person["filmography"][0]["local_movie_id"] == movie_id

@@ -34,8 +34,8 @@ class PeopleSynchronizer:
             person = self.repository.find_by_tmdb_id(tmdb_person_id)
             if person is None or self.repository.refresh_is_due(person):
                 try:
-                    bundle = self.tmdb.get_person_bundle(tmdb_person_id)
-                    person_id, created = self.repository.upsert_person(bundle)
+                    profile = self.tmdb.get_person_profile(tmdb_person_id)
+                    person_id, created = self.repository.upsert_person(profile)
                 except (TMDBAPIError, KeyError, TypeError, ValueError) as error:
                     summary["failures"].append(
                         f"Person {tmdb_person_id}: {error}"

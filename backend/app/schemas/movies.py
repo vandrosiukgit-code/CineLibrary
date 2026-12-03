@@ -138,7 +138,7 @@ class MovieDraftImportRequest(BaseModel):
 
     movie: MovieCardDraft
     sources: list[MovieSourceDraft]
-    watched: bool = True
+    watched: bool = False
     personal_rating: int | None = Field(
         default=None, alias="personalRating", ge=1, le=5
     )
@@ -149,6 +149,9 @@ class MovieDraftImportRequest(BaseModel):
 
 class MovieRead(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
+
+    in_library: bool = Field(serialization_alias="inLibrary")
+    has_personal_marks: bool = Field(serialization_alias="hasPersonalMarks")
 
     id: int
     title: str

@@ -264,6 +264,9 @@ def test_retry_after_telegram_refusal_reuses_new_movie_and_cl_id(download_client
     assert before["availability"] == "missing"
     assert before["userData"]["inWishlist"] is False
     assert before["userData"]["watched"] is False
+    assert before["inLibrary"] is False
+    assert before["hasPersonalMarks"] is False
+    assert client.get("/api/movies", params={"personalLibrary": True, "search": before["title"]}).json() == []
 
     response = client.post(f"{REQUESTS}/by-tmdb", json=payload)
 

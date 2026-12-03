@@ -90,6 +90,23 @@ class TMDBClient:
     def get_movie_credits(self, tmdb_id: int) -> dict[str, Any]:
         return self._get(f"/movie/{tmdb_id}/credits", {"language": "ru-RU"})
 
+    def get_person_profile(self, person_id: int) -> dict[str, Any]:
+        return self._get(
+            f"/person/{person_id}",
+            {"language": "ru-RU", "append_to_response": "external_ids,translations"},
+        )
+
+    def get_person_filmography(self, person_id: int) -> dict[str, Any]:
+        return self._get(
+            f"/person/{person_id}/combined_credits", {"language": "ru-RU"}
+        )
+
+    def get_genres(self, media_type: str) -> dict[str, Any]:
+        return self._get(f"/genre/{media_type}/list", {"language": "ru-RU"})
+
+    def get_filmography_work(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
+        return self._get(f"/{media_type}/{tmdb_id}", {"language": "ru-RU"})
+
     def get_person_bundle(self, person_id: int) -> dict[str, Any]:
         return self._get(
             f"/person/{person_id}",

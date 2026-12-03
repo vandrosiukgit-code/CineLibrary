@@ -2,20 +2,27 @@ import type { AvailabilityStatus } from './movieCatalog'
 
 const API_URL = '/api/people'
 
-export interface PersonFilmographyItem {
+export interface FilmographyWork {
+  mediaType: 'movie' | 'tv'
   tmdbMovieId: number
-  localMovieId: number | null
-  creditKind: 'cast' | 'crew'
   title: string
   originalTitle: string
   releaseYear: number | null
+  posterUrl: string | null
+  voteAverage: number | null
+  overview: string | null
+  genres: string[]
+}
+
+export interface PersonFilmographyItem extends FilmographyWork {
+  documentary: boolean
+  localMovieId: number | null
+  creditKind: 'cast' | 'crew'
   character: string | null
   department: string | null
   job: string | null
-  posterUrl: string | null
-  voteAverage: number | null
   inLibrary: boolean
-  availability: AvailabilityStatus
+  availability: AvailabilityStatus | null
 }
 
 export interface PersonRecord {
@@ -37,6 +44,7 @@ export interface PersonRecord {
   lastRefreshedAt: string
   nextRefreshAt: string
   filmography: PersonFilmographyItem[]
+  filmographyUnavailable: boolean
 }
 
 export async function loadPerson(
@@ -46,4 +54,14 @@ export async function loadPerson(
   const response = await fetch(`${API_URL}/${personId}`, { signal })
   if (!response.ok) throw new Error('Не удалось загрузить карточку человека')
   return (await response.json()) as PersonRecord
+}
+
+export async function loadFilmographyWork(
+  mediaType: FilmographyWork['mediaType'],
+  tmdbId: number,
+  signal: AbortSignal,
+): Promise<FilmographyWork> {
+  const response = await fetch(`${API_URL}/filmography/${mediaType}/${tmdbId}`, { signal })
+  if (!response.ok) throw new Error('Не удалось загрузить сведения о произведении')
+  return (await response.json()) as FilmographyWork
 }

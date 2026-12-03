@@ -158,11 +158,43 @@ def test_personal_data_can_be_updated_without_changing_metadata(client):
     assert updated["userData"]["inWishlist"] is False
 
 
+def test_remove_library_entry_keeps_shared_card_file_and_request(client):
+    original = client.get("/api/movies/1").json()
+    payload = {"tmdbMovieId": original["tmdbId"], "localMovieId": 1, "title": original["title"]}
+    client.post("/api/movies/download-requests", json=payload).raise_for_status()
+    assert client.delete("/api/movies/1/library-entry").status_code == 204
+    assert client.delete("/api/movies/1/library-entry").status_code == 404
+    shared = client.get("/api/movies/1").json()
+    assert not shared["inLibrary"] and not shared["hasPersonalMarks"]
+    assert not shared["userData"]["watched"] and not shared["userData"]["tags"]
+    assert shared["availability"] == original["availability"]
+    assert shared["sources"] == original["sources"]
+    assert 1 not in {m["id"] for m in client.get("/api/movies?personalLibrary=true").json()}
+    assert any(r["localMovieId"] == 1 for r in client.get("/api/movies/download-requests").json())
+
+
 def test_unknown_movie_returns_not_found(client):
     assert client.get("/api/movies/999").status_code == 404
     assert client.patch(
         "/api/movies/999/user-data", json={"watched": True}
     ).status_code == 404
+
+
+def test_watch_and_marks_are_independent_from_membership_and_disk(client):
+    path = "/api/movies/3/user-data"
+    original = client.get("/api/movies/3").json()
+    assert original["inLibrary"] and not original["hasPersonalMarks"]
+    marked = client.patch(path, json={"comment": "Личная заметка"}).json()
+    assert marked["hasPersonalMarks"] and not marked["userData"]["watched"]
+    for watched in (True, False):
+        result = client.patch(path, json={"watched": watched}).json()
+        assert result["inLibrary"] and result["hasPersonalMarks"]
+        assert result["availability"] == original["availability"]
+        assert result["userData"]["watched"] is watched
+        assert result["userData"]["comment"] == "Личная заметка"
+        assert result["id"] in {m["id"] for m in client.get("/api/movies", params={"personalLibrary": True}).json()}
+    cleared = client.patch(path, json={"comment": "  "}).json()
+    assert cleared["inLibrary"] and not cleared["hasPersonalMarks"]
 
 
 def test_structured_taste_tags_can_be_added_and_replaced(client):

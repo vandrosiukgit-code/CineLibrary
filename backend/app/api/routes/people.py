@@ -1,10 +1,10 @@
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 
-from app.clients.tmdb import TMDBConfigurationError, TMDBClient
+from app.clients.tmdb import TMDBAPIError, TMDBConfigurationError, TMDBClient
 from app.repositories.people import PeopleRepository
-from app.schemas.people import PeopleSyncResult, PersonRead
+from app.schemas.people import FilmographyMediaType, FilmographyWorkRead, PeopleSyncResult, PersonRead
 from app.services.people_sync import PeopleSynchronizer
 
 
@@ -17,10 +17,24 @@ def get_repository(request: Request) -> PeopleRepository:
 
 @router.get("/{person_id}", response_model=PersonRead, response_model_by_alias=True)
 def get_person(person_id: int, request: Request):
-    person = get_repository(request).get_person(person_id)
+    person = request.app.state.filmography.get_person(person_id)
     if person is None:
         raise HTTPException(status_code=404, detail="Person not found")
     return person
+
+
+@router.get("/filmography/{media_type}/{tmdb_id}", response_model=FilmographyWorkRead)
+def get_filmography_work(
+    media_type: FilmographyMediaType,
+    tmdb_id: Annotated[int, Path(gt=0)],
+    request: Request,
+):
+    try:
+        return request.app.state.filmography.get_work(media_type, tmdb_id)
+    except TMDBConfigurationError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except TMDBAPIError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
 
 
 @router.post(

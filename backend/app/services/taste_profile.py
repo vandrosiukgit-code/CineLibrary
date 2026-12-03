@@ -18,7 +18,7 @@ class TasteProfileBuilder:
         self.movie_dna = movie_dna
 
     def build(self) -> dict[str, Any]:
-        movies = self.repository.list_movies(watched=True, sort="release_desc")
+        movies = self.repository.list_movies(watched=True, personal_library=True, sort="release_desc")
         tag_definitions = {
             tag["code"]: tag for tag in self.repository.list_taste_tags()
         }

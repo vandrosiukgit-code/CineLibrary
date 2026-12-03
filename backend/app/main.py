@@ -17,6 +17,7 @@ from app.services.recommendation_jobs import RecommendationJobManager
 from app.services.media_sync import MediaSyncScheduler
 from app.services.telegram_delivery import TelegramDeliveryService
 from app.services.api_credentials import APICredentialsService
+from app.services.filmography import FilmographyService
 
 
 def create_app(
@@ -38,6 +39,7 @@ def create_app(
             completed_message="Синхронизация завершена.",
         )
         application.state.people_repository = PeopleRepository(database)
+        application.state.filmography = FilmographyService(application.state.people_repository)
         application.state.recommendation_sessions = RecommendationSessionStore()
         application.state.recommendation_jobs = RecommendationJobManager()
         application.state.library_import_jobs = RecommendationJobManager(

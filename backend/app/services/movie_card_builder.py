@@ -177,6 +177,8 @@ class MovieCardBuilder:
 
     @staticmethod
     def _rating(movie: dict[str, Any]) -> float | None:
+        if movie.get("vote_count") == 0:
+            return None
         rating = movie.get("vote_average")
         return float(rating) if rating is not None else None
 

@@ -31,3 +31,5 @@ Thumbs.db
 # Local development files
 main.py
 logs/
+
+/tag_genom/genome-scores.csv

@@ -66,9 +66,10 @@ class LibraryImportService:
                     MovieDraftImportRequest(
                         movie=result.movie,
                         sources=result.sources,
-                        watched=True,
+                        watched=mark_existing_watched,
                         availability="missing",
-                    )
+                    ),
+                    personal_library=mark_existing_watched,
                 )
                 status = "imported"
             elif result.status == "already_exists" and result.existing_movie_id:

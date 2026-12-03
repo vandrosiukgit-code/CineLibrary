@@ -14,7 +14,7 @@ D:\КИНО\CineLibrary\
         README_opera_torrent_history.md
 ```
 
-## 2. Подготовка к запуску (Windows PowerShell)
+## 2. Обязательная подготовка к запуску (Windows PowerShell)
 
 Перейти в корневую папку проекта:
 
@@ -24,30 +24,50 @@ cd 'D:\КИНО\CineLibrary'
 
 Все команды ниже используют Python непосредственно из виртуального окружения проекта. Активировать окружение отдельно не требуется. Запускать frontend или backend CineLibrary также не нужно.
 
+### Полностью закрыть Opera
+
+На данном компьютере при работающем браузере скрипт получил ошибку `database is locked`. Поэтому перед выгрузкой необходимо закрыть все окна Opera, предварительно сохранив нужные данные.
+
+Проверить, остались ли процессы браузера:
+
+```powershell
+Get-Process opera -ErrorAction SilentlyContinue
+```
+
+Если команда ничего не выводит, процессы Opera не обнаружены. Если процессы остались, дождись завершения браузера или закрой их штатным способом. Не запускай Opera до окончания выгрузки.
+
+### Проверить путь к базе (при необходимости)
+
+```powershell
+Test-Path "$env:APPDATA\Opera Software\Opera Stable\Default\History"
+```
+
+Ожидаемый результат — `True`.
+
 ## 3. Получить историю за нужный период
 
 Пример: с 27 ноября 2025 года по 27 ноября 2026 года.
 
 ```powershell
-.\.venv\Scripts\python.exe .\catalog_tools\opera_torrent_history.py --from 2025-11-27 --to 2026-11-27 --output .\catalog_tools\torrents.json
+.\.venv\Scripts\python.exe .\catalog_tools\opera_torrent_history.py --from 2025-11-27 --to 2026-11-27 --history "$env:APPDATA\Opera Software\Opera Stable\Default\History" --output .\catalog_tools\torrents.txt
 ```
 
 Менять нужно только даты после `--from` и `--to`. Формат: `ГГГГ-ММ-ДД`. Обе даты включаются в выборку. Отбор производится по времени начала скачивания, в локальном часовом поясе Windows.
 
-Результат сохраняется в `catalog_tools\torrents.json`. При повторном запуске с тем же именем файл перезаписывается, а не дополняется. Для сохранения предыдущих выгрузок используй разные имена файлов.
+Результат сохраняется в `catalog_tools\torrents.txt`. При повторном запуске с тем же именем файл перезаписывается, а не дополняется. Для сохранения предыдущих выгрузок используй разные имена файлов.
 
 ### Последние 12 месяцев автоматически
 
 ```powershell
 $from = (Get-Date).AddYears(-1).ToString('yyyy-MM-dd')
 $to = (Get-Date).ToString('yyyy-MM-dd')
-.\.venv\Scripts\python.exe .\catalog_tools\opera_torrent_history.py --from $from --to $to --output .\catalog_tools\torrents.json
+.\.venv\Scripts\python.exe .\catalog_tools\opera_torrent_history.py --from $from --to $to --history "$env:APPDATA\Opera Software\Opera Stable\Default\History" --output .\catalog_tools\torrents.txt
 ```
 
 ### Вывести результат прямо в терминал
 
 ```powershell
-.\.venv\Scripts\python.exe .\catalog_tools\opera_torrent_history.py --from 2026-11-01 --to 2026-11-27
+.\.venv\Scripts\python.exe .\catalog_tools\opera_torrent_history.py --from 2026-11-01 --to 2026-11-27 --history "$env:APPDATA\Opera Software\Opera Stable\Default\History"
 ```
 
 ### Посмотреть справку
@@ -56,95 +76,51 @@ $to = (Get-Date).ToString('yyyy-MM-dd')
 .\.venv\Scripts\python.exe .\catalog_tools\opera_torrent_history.py --help
 ```
 
-## 4. Где скрипт ищет журнал Opera
+## 4. Расположение журнала Opera на данном компьютере
 
-По умолчанию проверяются:
+По данным `opera://about` (Opera 140) профиль расположен здесь:
 
-- `%APPDATA%\Opera Software\Opera Stable\History`
-- `%APPDATA%\Opera Software\Opera GX Stable\History`
-
-Если не найден ни один файл или найдены оба, необходимо указать путь вручную. Открой в Opera `opera://about`, найди путь к профилю и передай его параметром `--history`.
-
-Пример для стандартной Opera:
-
-```powershell
-.\.venv\Scripts\python.exe .\catalog_tools\opera_torrent_history.py --from 2025-11-27 --to 2026-11-27 --history "$env:APPDATA\Opera Software\Opera Stable\History" --output .\catalog_tools\torrents.json
+```text
+C:\Users\Zver\AppData\Roaming\Opera Software\Opera Stable\Default
 ```
 
-Можно указать как сам файл `History`, так и папку профиля. База открывается в режиме только чтения; временная копия не создаётся. Если браузер блокирует доступ, полностью закрой Opera и повтори команду.
+Файл журнала загрузок:
+
+```text
+C:\Users\Zver\AppData\Roaming\Opera Software\Opera Stable\Default\History
+```
+
+Текущая версия скрипта автоматически проверяет только `Opera Stable\History` и `Opera GX Stable\History`, без подпапки `Default`. Поэтому **во всех командах выгрузки необходимо передавать `--history` явно**. В командах этой инструкции используется `$env:APPDATA`, который подставляет путь к Roaming текущего пользователя Windows.
+
+Если профиль изменится, открой в Opera `opera://about`, найди строку «Профиль», добавь к пути `\History` и обнови аргумент `--history`. Затем полностью закрой браузер.
+
+База открывается в режиме только чтения; временная копия не создаётся. Работающий браузер может блокировать доступ даже в этом режиме.
 
 ## 5. Формат результата
 
-JSON-массив записей, отсортированных по времени скачивания. Условный пример:
+Обычный текст UTF-8: одно исходное имя скачанного файла на строку, без конечного расширения `.torrent`. Даты, ссылки и другие метаданные в TXT не включаются. Порядок хронологический; повторные загрузки сохраняются. Если совпадений нет, файл будет пустым. Имена не преобразуются в названия фильмов: если Opera сохранила имя с ID раздачи, оно останется таким же.
 
-```json
-[
-  {
-    "downloaded_at": "2026-05-12T18:32:00+03:00",
-    "filename": "[rutracker.org].t6541230.torrent",
-    "topic_id": 6541230,
-    "topic_url": "https://rutracker.org/forum/viewtopic.php?t=6541230",
-    "download_url": "https://rutracker.org/forum/dl.php?t=6541230",
-    "local_path": "D:/Downloads/[rutracker.org].t6541230.torrent"
-  }
-]
-```
+## 6. Использование из Python
 
-| Поле | Значение |
-|---|---|
-| `downloaded_at` | Дата и время начала скачивания с часовым поясом |
-| `filename` | Имя торрент-файла |
-| `topic_id` | ID раздачи, если удалось определить |
-| `topic_url` | Сформированная ссылка на раздачу, если известен ID |
-| `download_url` | Последний адрес в цепочке загрузки, если сохранился |
-| `local_path` | Путь сохранения файла по журналу Opera |
-
-Неизвестные ID и ссылки могут иметь значение `null`. Повторные скачивания сохраняются отдельными записями.
-
-Открыть результат в Блокноте:
-
-```powershell
-notepad .\catalog_tools\torrents.json
-```
-
-Посчитать количество записей:
-
-```powershell
-@(Get-Content .\catalog_tools\torrents.json -Raw -Encoding UTF8 | ConvertFrom-Json).Count
-```
-
-## 6. Вызов из кода CineLibrary
+Функция `get_torrents` сохраняет прежний интерфейс и возвращает список словарей для интеграции с CineLibrary. Чтобы получить только имена:
 
 ```python
 from catalog_tools.opera_torrent_history import get_torrents
 
-torrents = get_torrents(
-    date_from="2025-11-27",
-    date_to="2026-11-27",
-)
+rows = get_torrents('2025-11-27', '2026-11-27',
+    history_path=r'C:\Users\Zver\AppData\Roaming\Opera Software\Opera Stable\Default\History')
+names = [row['filename'][:-len('.torrent')] for row in rows]
 ```
 
-Функция возвращает список словарей. При необходимости передай третий аргумент `history_path` с путём к базе или профилю. Импорт сам по себе не запускает выборку и не создаёт JSON-файл. Ошибки чтения и неверных дат передаются вызывающему коду.
+## 7. Диагностика
 
-## 7. Если возникла проблема
+- `database is locked`: полностью закрой Opera и повтори запуск.
+- `Не найден единственный профиль Opera`: передай `--history` как в основной команде.
+- Пустой TXT: проверь период и журнал Opera (`Ctrl+J`). Скрипт извлекает только сохранённые записи завершённых загрузок RuTracker, не историю посещений и не данные торрент-клиента.
+- После запуска проверь `$LASTEXITCODE`: 0 — успех, 1 — ошибка импорта. При ошибке старый файл выгрузки может сохраниться.
 
-| Симптом | Действие |
-|---|---|
-| Python или скрипт не найден | Проверить текущую папку и расположение `.venv` и `catalog_tools` |
-| Не найден единственный профиль Opera | Указать `--history`, см. раздел 4 |
-| База занята / ошибка SQLite | Полностью закрыть Opera и повторить запуск |
-| Неподдерживаемая структура таблицы | Передать сообщение об ошибке Codex для адаптации скрипта к версии браузера |
-| Начальная дата позже конечной | Проверить параметры периода |
-| Результат `[]` | Проверить период, профиль и журнал загрузок Opera (`Ctrl+J`) |
-| Не удаётся записать JSON | Проверить права и наличие папки назначения |
+Количество строк выгрузки:
 
-## 8. Ограничения и назначение в проекте
-
-- Читается только сохранившийся журнал загрузок, а не история посещений страниц.
-- Выбираются завершённые загрузки `.torrent`, связанные с доменом `rutracker.org` или его поддоменами. Другие домены и зеркала не учитываются.
-- Удалённые из журнала записи не восстанавливаются. Физическое наличие `.torrent` на диске не требуется.
-- Скачивание торрент-файла не подтверждает загрузку содержимого раздачи или просмотр фильма.
-- Скрипт не определяет название фильма через TMDB, не посещает страницы раздач и не добавляет фильмы в каталог. Эти операции выполняются отдельно.
-- JSON может содержать личные пути и историю загрузок. Храни его локально, не добавляй в Git без необходимости.
-
-Инструкция составлена по исходному коду `opera_torrent_history.py`. Работа с реальной базой Opera пользователя требует локальной проверки.
+```powershell
+(Get-Content .\catalog_tools\torrents.txt -Encoding UTF8 | Measure-Object -Line).Lines
+```
