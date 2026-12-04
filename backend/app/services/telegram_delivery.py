@@ -89,10 +89,30 @@ def _format_movie(movie: dict[str, Any], file_name: str, number: int | None) -> 
     return "\n".join(lines)
 
 
-def build_movie_file_name(movie_id: int, international_title: str) -> str:
-    safe_title = re.sub(r"[^\w.-]+", "_", international_title, flags=re.UNICODE)
-    safe_title = safe_title.strip("._") or "movie"
-    return f"CL-{movie_id:06d}_{safe_title}"[:240]
+def build_movie_file_name(movie_id: int, title: str, international_title: str, year: int) -> str:
+    if not isinstance(movie_id, int) or movie_id <= 0 or not isinstance(year, int) or not 1000 <= year <= 9999:
+        raise TelegramDeliveryError("Для имени файла нужны год выпуска и положительный идентификатор CL.")
+
+    def clean(value: str) -> str:
+        return " ".join(re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", value or "").split()).strip(" .")
+
+    local, original = clean(title), clean(international_title)
+    if not (local or original):
+        raise TelegramDeliveryError("Для имени файла нужно название фильма.")
+    local, original = local or original, original or local
+    suffix = f" ({year}) [CL-{movie_id:06d}]"
+    # Leave room for the extension and .!qb within a Windows path component.
+    budget = 240 - len(suffix) - 3
+    if re.match(r"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])\.", local, re.I):
+        local = "_" + local
+    def units(value: str) -> int:
+        return len(value.encode("utf-16-le")) // 2
+
+    local_limit = max(budget // 2, budget - units(original))
+    local = local.encode("utf-16-le")[:2 * local_limit].decode("utf-16-le", "ignore").rstrip(" .")
+    original_limit = budget - units(local)
+    original = original.encode("utf-16-le")[:2 * original_limit].decode("utf-16-le", "ignore").rstrip(" .")
+    return f"{local} - {original}{suffix}"
 
 
 class TelegramDeliveryService:

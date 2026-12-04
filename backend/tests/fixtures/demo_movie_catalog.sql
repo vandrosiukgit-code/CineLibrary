@@ -75,6 +75,14 @@ INSERT INTO movie_files (movie_id, status) VALUES
     (4, 'missing'),
     (5, 'available');
 
+-- Simulate copies confirmed by a previous scan of the demo library.
+UPDATE movie_files SET observation = 'copy', scan_root = '/demo',
+    file_format = 'video',
+    file_name = printf('Demo - Film (2020) [CL-%06d].mkv', movie_id)
+        || CASE status WHEN 'downloading' THEN '.!qb' ELSE '' END
+WHERE status IN ('available', 'downloading');
+UPDATE movie_files SET file_path = '/demo/' || file_name WHERE observation = 'copy';
+
 INSERT INTO movie_sources (movie_id, source_name, source_url, checked_at) VALUES
     (1, 'IMDb', 'https://www.imdb.com/title/tt1856101/', '2026-11-18'),
     (1, 'TMDB', 'https://www.themoviedb.org/movie/335984', '2026-11-18'),

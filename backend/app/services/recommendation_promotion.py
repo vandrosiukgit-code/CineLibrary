@@ -49,6 +49,9 @@ class RecommendationPromotionService:
 
     def _tmdb_id(self, session_id: str, recommendation_id: str) -> int:
         stored = self.sessions.get_recommendation(session_id, recommendation_id)
+        result_card = stored.get("public")
+        if result_card is not None and result_card.work is not None and not result_card.can_request_download:
+            raise RecommendationPromotionError("Для этой рекомендации заявка на загрузку недоступна.")
         result = stored["librarian_result"]
         if result.status == "draft_ready" and result.movie is not None:
             return result.movie.tmdb_id

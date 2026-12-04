@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Any
 
@@ -9,12 +10,24 @@ from app.schemas.movies import MovieDraftImportRequest
 
 LOCAL_LIBRARY_OWNER_ID = 1
 
+
+def tmdb_source_types(movie: dict[str, Any]) -> set[str]:
+    return {
+        match[1].lower()
+        for entry in movie.get("sources", [])
+        if (match := re.match(
+            r"https?://(?:(?:www|api)\.)?themoviedb\.org/(?:3/)?(movie|tv)/(\d+)\b",
+            entry["source_url"], flags=re.IGNORECASE,
+        )) and int(match[2]) == movie.get("tmdb_id")
+    }
+
 MOVIE_AVAILABILITY_SQL = """(
     SELECT CASE
         WHEN SUM(mf.status = 'available') > 0 THEN 'available'
         WHEN SUM(mf.status = 'downloading') > 0 THEN 'downloading'
+        WHEN SUM(mf.observation = 'interrupted') > 0 THEN 'interrupted'
         ELSE 'missing'
-    END FROM movie_files mf WHERE mf.movie_id = m.id
+    END FROM movie_files mf WHERE mf.movie_id = m.id AND mf.observation IS NOT NULL
 )"""
 
 
@@ -167,12 +180,35 @@ class MovieRepository:
             ).fetchall()
             return [row["display_name"] for row in rows]
 
-    def find_by_tmdb_id(self, tmdb_id: int) -> dict[str, Any] | None:
+    def find_by_tmdb_id(
+        self, tmdb_id: int, *, include_reserved: bool = False
+    ) -> dict[str, Any] | None:
         with self.database.connect() as connection:
             row = connection.execute(
                 "SELECT id FROM movies WHERE tmdb_id = ?", (tmdb_id,)
             ).fetchone()
-            return self._get_movie(connection, row["id"]) if row else None
+            return self._get_movie(
+                connection, row["id"], include_reserved=include_reserved
+            ) if row else None
+
+    def reserve_download_movie(
+        self, tmdb_id: int, title: str, original_title: str,
+        release_year: int, poster_url: str | None,
+    ) -> dict[str, Any]:
+        # A reservation gets a CL but has no movie_user_data row until catalogue import.
+        with self.database.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO movies (tmdb_id, title, original_title, release_year, poster_url)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(tmdb_id) DO NOTHING
+                """,
+                (tmdb_id, title, original_title, release_year, poster_url),
+            )
+            movie_id = connection.execute(
+                "SELECT id FROM movies WHERE tmdb_id = ?", (tmdb_id,)
+            ).fetchone()["id"]
+            return self._get_movie(connection, movie_id, include_reserved=True)
 
     def list_download_requests(self) -> list[dict[str, Any]]:
         with self.database.connect() as connection:
@@ -250,7 +286,7 @@ class MovieRepository:
                 """
                 UPDATE movie_files
                 SET status = 'downloading'
-                WHERE movie_id = ? AND status != 'available'
+                WHERE movie_id = ? AND status != 'available' AND observation IS NULL
                 """,
                 (movie_id,),
             ).rowcount
@@ -292,11 +328,18 @@ class MovieRepository:
         movie = payload.movie
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            duplicate = connection.execute(
-                "SELECT id, tmdb_id, imdb_id FROM movies WHERE tmdb_id = ? OR imdb_id = ?",
+            matches = connection.execute(
+                """
+                SELECT m.id, m.tmdb_id, m.imdb_id, ud.movie_id IS NULL AS reserved
+                FROM movies m LEFT JOIN movie_user_data ud ON ud.movie_id = m.id
+                WHERE m.tmdb_id = ? OR m.imdb_id = ?
+                """,
                 (movie.tmdb_id, movie.imdb_id),
-            ).fetchone()
-            if duplicate:
+            ).fetchall()
+            if len(matches) > 1:
+                raise MovieAlreadyExistsError("Movie already exists")
+            duplicate = matches[0] if matches else None
+            if duplicate and (not duplicate["reserved"] or duplicate["tmdb_id"] != movie.tmdb_id):
                 if (personal_library and duplicate["tmdb_id"] == movie.tmdb_id
                         and (not duplicate["imdb_id"] or not movie.imdb_id or duplicate["imdb_id"] == movie.imdb_id)):
                     attached = connection.execute(
@@ -312,7 +355,7 @@ class MovieRepository:
                         return self._get_movie(connection, duplicate["id"])
                 raise MovieAlreadyExistsError("Movie already exists")
 
-            cursor = connection.execute(
+            movie_id = connection.execute(
                 """
                 INSERT INTO movies (
                     title, original_title, release_year, tmdb_id, imdb_id,
@@ -320,6 +363,15 @@ class MovieRepository:
                     certification_country, certification_rating, imdb_rating,
                     tmdb_rating, is_new
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(tmdb_id) DO UPDATE SET
+                    title = excluded.title, original_title = excluded.original_title,
+                    release_year = excluded.release_year, imdb_id = excluded.imdb_id,
+                    runtime_minutes = excluded.runtime_minutes, original_language = excluded.original_language,
+                    overview = excluded.overview, poster_url = excluded.poster_url,
+                    certification_country = excluded.certification_country,
+                    certification_rating = excluded.certification_rating, imdb_rating = excluded.imdb_rating,
+                    tmdb_rating = excluded.tmdb_rating, is_new = excluded.is_new, updated_at = CURRENT_TIMESTAMP
+                RETURNING id
                 """,
                 (
                     movie.title,
@@ -336,8 +388,7 @@ class MovieRepository:
                     movie.imdb_rating,
                     movie.tmdb_rating,
                 ),
-            )
-            movie_id = cursor.lastrowid
+            ).fetchone()["id"]
 
             for sort_order, genre in enumerate(movie.genres):
                 connection.execute(
@@ -420,8 +471,11 @@ class MovieRepository:
                 ),
             )
             connection.execute(
-                "INSERT INTO movie_files (movie_id, status) VALUES (?, ?)",
-                (movie_id, payload.availability),
+                """
+                INSERT INTO movie_files (movie_id, status)
+                SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM movie_files WHERE movie_id = ?)
+                """,
+                (movie_id, payload.availability, movie_id),
             )
             return self._get_movie(connection, movie_id)
 
@@ -452,7 +506,7 @@ class MovieRepository:
 
         with self.database.connect() as connection:
             exists = connection.execute(
-                "SELECT 1 FROM movies WHERE id = ?", (movie_id,)
+                "SELECT 1 FROM movie_user_data WHERE movie_id = ?", (movie_id,)
             ).fetchone()
             if exists is None:
                 return None
@@ -508,17 +562,18 @@ class MovieRepository:
             return self._get_movie(connection, movie_id)
 
     def _get_movie(
-        self, connection: sqlite3.Connection, movie_id: int
+        self, connection: sqlite3.Connection, movie_id: int, *, include_reserved: bool = False
     ) -> dict[str, Any] | None:
         movie = connection.execute(
             f"""
-            SELECT m.*, ud.watched, ud.personal_rating, ud.comment, ud.in_wishlist, ud.library_owner_id,
+            SELECT m.*, ud.watched, ud.personal_rating, COALESCE(ud.comment, '') AS comment,
+                   ud.in_wishlist, ud.library_owner_id,
                    {MOVIE_AVAILABILITY_SQL} AS availability
             FROM movies m
-            JOIN movie_user_data ud ON ud.movie_id = m.id
-            WHERE m.id = ?
+            LEFT JOIN movie_user_data ud ON ud.movie_id = m.id
+            WHERE m.id = ? AND (ud.movie_id IS NOT NULL OR ?)
             """,
-            (movie_id,),
+            (movie_id, include_reserved),
         ).fetchone()
         if movie is None:
             return None

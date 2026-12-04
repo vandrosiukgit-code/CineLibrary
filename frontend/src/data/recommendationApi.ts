@@ -1,15 +1,48 @@
+import type { FilmographyWork } from './personApi'
+
 const API_URL = '/api/agents/movie-recommender'
 
-export interface ConfiguratorAnswer {
-  cardId: string
-  title: string
-  values: string[]
-  skipped: boolean
-}
-
 export interface ReferenceMovie {
+  mediaType: 'movie' | 'tv'
   tmdbId: number
   relation: 'similar' | 'avoid'
+  note?: string
+}
+
+export interface RecommendationProfileAvailability {
+  personalPreferences: boolean
+  libraryDnaProfile: boolean
+}
+
+export interface RecommendationProfileOptions {
+  usePersonalPreferences: boolean
+  useLibraryDnaProfile: boolean
+}
+
+export interface RecommendationConstraints {
+  category: 'movie' | 'tv' | 'doc' | null
+  yearFrom: number | null
+  yearTo: number | null
+  country: string | null
+  originalLanguage: string | null
+  ageRating: { country: string; rating: string } | null
+  minTmdbRating: number | null
+  allowPreviouslyWatched: boolean
+}
+
+export interface RecommendationConstraintOptions {
+  countries: Record<string, string | null>
+  languages: Record<string, string | null>
+  certifications: Record<string, string[]>
+  certificationsByType?: Record<'movie' | 'tv', Record<string, string[]>>
+}
+
+export interface RecommendationRequest extends RecommendationProfileOptions {
+  wish: string
+  references: ReferenceMovie[]
+  genres: { required: number[]; preferred: number[]; excluded: number[] }
+  constraints: RecommendationConstraints
+  limit: number
 }
 
 export interface SuggestedMovie {
@@ -51,10 +84,13 @@ export interface TemporaryRecommendation {
   issues: string[]
   scoreExplanation?: string | null
   canRequestDownload?: boolean
+  mediaType?: 'movie' | 'tv'
+  work?: FilmographyWork | null
   breakdown?: {
     chefPick: boolean
     wishScore: number | null
     referenceScore: number | null
+    preferredGenreBonus?: number
     matches: Array<{ label: string; score: number | null; detail: string }>
     summary: string
   } | null
@@ -65,6 +101,7 @@ export interface RecommendationResponse {
   tasteProfile: Record<string, unknown>
   prompt: string
   movies: TemporaryRecommendation[]
+  shortfallReasons?: string[]
 }
 
 export interface RecommendationJobLog {
@@ -81,22 +118,46 @@ export interface RecommendationJob {
   error: string | null
 }
 
-async function readError(response: Response, fallback: string): Promise<Error> {
-  const body = (await response.json().catch(() => null)) as
-    | { detail?: string }
-    | null
-  return new Error(body?.detail || fallback)
+export class RecommendationApiError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
 }
 
-export async function startRecommendationJob(
-  answers: ConfiguratorAnswer[],
-  count: number,
-  references: ReferenceMovie[] = [],
-): Promise<RecommendationJob> {
+async function readError(response: Response, fallback: string): Promise<RecommendationApiError> {
+  const body = (await response.json().catch(() => null)) as
+    | { detail?: string | { msg?: string }[] }
+    | null
+  const detail = body?.detail
+  if (typeof detail === 'string') return new RecommendationApiError(detail || fallback, response.status)
+  const messages = Array.isArray(detail) ? [...new Set(detail.map(item => item.msg).filter(Boolean))] : []
+  return new RecommendationApiError(messages.length ? messages.join('. ') : fallback, response.status)
+}
+
+export async function loadRecommendationConstraintOptions(signal: AbortSignal): Promise<RecommendationConstraintOptions> {
+  const response = await fetch(`${API_URL}/constraint-options`, { signal })
+  if (!response.ok) throw await readError(response, 'Не удалось загрузить справочники TMDB')
+  return (await response.json()) as RecommendationConstraintOptions
+}
+
+export async function loadRecommendationProfileAvailability(
+  signal: AbortSignal,
+): Promise<RecommendationProfileAvailability> {
+  const response = await fetch(`${API_URL}/profile-availability`, { signal })
+  if (!response.ok) {
+    throw await readError(response, 'Не удалось проверить доступность профилей')
+  }
+  return (await response.json()) as RecommendationProfileAvailability
+}
+
+export async function startRecommendationJob(snapshot: RecommendationRequest, requestKey: string): Promise<RecommendationJob> {
   const response = await fetch(`${API_URL}/recommend/jobs`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ answers, count, references }),
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': requestKey },
+    body: JSON.stringify(snapshot),
   })
   if (!response.ok) {
     throw await readError(response, 'Не удалось запустить подбор фильмов')
@@ -105,8 +166,9 @@ export async function startRecommendationJob(
 }
 export async function loadRecommendationJob(
   jobId: string,
+  signal?: AbortSignal,
 ): Promise<RecommendationJob> {
-  const response = await fetch(`${API_URL}/recommend/jobs/${jobId}`)
+  const response = await fetch(`${API_URL}/recommend/jobs/${jobId}`, { signal })
   if (!response.ok) {
     throw await readError(response, 'Не удалось получить состояние подбора')
   }

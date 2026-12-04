@@ -3,12 +3,14 @@ import type { MovieView } from './movieApi'
 export const availabilityLabels = {
   available: 'На диске',
   downloading: 'Загружается',
+  interrupted: 'Загрузка не завершена',
   missing: 'Нет на диске',
 }
 
 export const availabilityDescriptions = {
   available: 'В медиатеке зарегистрирована готовая копия.',
   downloading: 'В медиатеке зарегистрирована незавершённая копия.',
+  interrupted: 'Ранее обнаруженная загрузка исчезла или оставила неполную копию.',
   missing: 'В каталоге нет сведений о копии в медиатеке.',
 }
 
@@ -32,9 +34,9 @@ export function savedSort(): CatalogSort {
   } catch { /* Storage can be unavailable in private browsing. */ }
   return 'rating_desc'
 }
-const collator = new Intl.Collator('ru', { sensitivity: 'base', numeric: true })
+export const compareCatalogNames = new Intl.Collator('ru', { sensitivity: 'base', numeric: true }).compare
 export function compareMovies(a: MovieView, b: MovieView, sort: CatalogSort) {
-  const titleOrder = collator.compare(a.title, b.title)
+  const titleOrder = compareCatalogNames(a.title, b.title)
   const direction = sort.endsWith('_asc') ? 1 : -1
   if (sort.startsWith('title')) return direction * titleOrder || a.id - b.id
   const value = (m: MovieView) => sort.startsWith('marks') ? Number(m.hasPersonalMarks)

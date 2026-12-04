@@ -1,26 +1,29 @@
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
-import { CatalogControls, CatalogIcon, CatalogMenu, CatalogSortMenu } from './components/CatalogControls'
 import {
-  availabilityDescriptions, availabilityLabels, compareMovies, initialFilters, marksDescription,
+  CatalogCategoryMenu, CatalogControls, CatalogGenresMenu, CatalogIcon, CatalogMenu, CatalogSortMenu,
+} from './components/CatalogControls'
+import {
+  availabilityDescriptions, availabilityLabels, compareCatalogNames, compareMovies, initialFilters, marksDescription,
   marksLabels, matchesCatalog, savedSort, watchLabels, type CatalogSort,
 } from './data/catalogFilters'
 import { ExternalAPIDialog, TelegramDialog } from './components/ConnectionSettings'
 import { MovieDetailCard } from './components/MovieDetailCard'
+import { MoviePreview } from './components/MoviePreview'
 import { PersonFilmography } from './components/PersonFilmography'
 import { RecommendationResults } from './components/RecommendationResults'
 import {
-  loadDownloadRequests,
   loadTasteTags,
   loadMovies,
+  loadTmdbGenres,
   requestMoviesByTmdb,
   saveUserData,
   type MovieView,
   type TasteTagDefinition,
+  type TmdbGenreDictionary,
 } from './data/movieApi'
 import type {
-  AvailabilityStatus,
   MovieCredit,
   MovieUserDataUpdate,
 } from './data/movieCatalog'
@@ -34,23 +37,28 @@ import {
 import {
   cancelRecommendationJob,
   loadRecommendationJob,
+  loadRecommendationConstraintOptions,
+  loadRecommendationProfileAvailability,
+  RecommendationApiError,
   startRecommendationJob,
+  type RecommendationConstraintOptions,
+  type RecommendationConstraints,
   type RecommendationJobLog,
+  type RecommendationProfileAvailability,
+  type RecommendationProfileOptions,
+  type RecommendationRequest,
   type RecommendationResponse,
+  type ReferenceMovie,
 } from './data/recommendationApi'
 import {
   cancelLibraryImport,
   loadLibraryImport,
   startCandidateLibraryImport,
   startLibraryImport,
-  getMediaSyncSettings,
-  browseMediaFolders,
-  saveMediaSyncSettings,
-  runMediaSync,
-  type MediaFolders,
   type LibraryImportItem,
   type LibraryImportLog,
 } from './data/librarianApi'
+import MediaSyncDialog from './components/MediaSyncDialog'
 import {
   CineLibraryWordmark,
   getTypographyVariant,
@@ -83,47 +91,143 @@ function formatPersonBirth(value: string) {
 }
 
 interface FilmographyPreview {
-  title: string
-  originalTitle: string
-  year: number | null
-  poster: string | null
-  genres: string[]
-  rating: number | null
-  overview: string
-  inLibrary: boolean
-  availability: AvailabilityStatus | null
-  mediaType: FilmographyWork['mediaType']
-  tmdbMovieId: number
-  top: number | undefined
-  bottom: number | undefined
-  maxHeight: number
-  left: number
-  width: number
+  work: FilmographyWork
+  anchor: HTMLElement
+  manual: boolean
+  documentary: boolean
 }
 
-type ReferenceRelation = 'similar' | 'avoid'
-type PreferenceRelation = 'prefer' | 'require' | 'exclude'
+interface ReferenceSelection extends ReferenceMovie {
+  movie: MovieView
+  note: string
+}
 
-interface ConfiguratorSelection<Relation extends string> {
-  id: string
+function referenceKey({ mediaType, tmdbId }: Pick<ReferenceMovie, 'mediaType' | 'tmdbId'>) {
+  return `${mediaType}:${tmdbId}`
+}
+
+const referencePageSize = 24
+const genreStates = [
+  { id: 'ignore', label: 'Не учитывать' },
+  { id: 'prefer', label: 'Желательно' },
+  { id: 'require', label: 'Обязательно' },
+  { id: 'exclude', label: 'Исключить' },
+] as const
+type GenreState = typeof genreStates[number]['id']
+
+const categoryNames = { movie: 'Художественные фильмы', tv: 'Сериалы', doc: 'Документальное кино' }
+const regionNames = new Intl.DisplayNames('ru', { type: 'region', fallback: 'none' })
+const languageNames = new Intl.DisplayNames('ru', { type: 'language', fallback: 'none' })
+const initialConstraints: Omit<RecommendationConstraints, 'yearFrom' | 'yearTo'> & {
+  yearFrom: string
+  yearTo: string
+} = {
+  category: null, yearFrom: '', yearTo: '', country: null, originalLanguage: null,
+  ageRating: null, minTmdbRating: null, allowPreviouslyWatched: false,
+}
+
+function constraintChoices(options: RecommendationConstraintOptions) {
+  const sortByName = (left: { name: string }, right: { name: string }) => left.name.localeCompare(right.name, 'ru')
+  const countryCode = /^[A-Z]{2}$/
+  const languageCode = /^[a-z]{2}$/
+  return {
+    countries: Object.entries(options.countries)
+      .filter(([id]) => countryCode.test(id))
+      .map(([id, name]) => ({ id, name: regionNames.of(id) ?? name ?? id }))
+      .sort(sortByName),
+    languages: Object.entries(options.languages)
+      .filter(([id]) => languageCode.test(id))
+      .map(([id, name]) => ({ id, name: languageNames.of(id) ?? name ?? id }))
+      .sort(sortByName),
+    ageRatings: Object.entries(options.certifications)
+      .filter(([country]) => countryCode.test(country))
+      .flatMap(([country, ratings]) => ratings.map(rating => ({
+        id: `${country}:${rating}`,
+        name: `${regionNames.of(country) ?? options.countries[country] ?? country} · ${rating}`,
+        country, rating,
+      })))
+      .sort(sortByName),
+  }
+}
+
+function ConstraintMenu({ label, value, options, change }: {
   label: string
-  relation: Relation
+  value: string | null
+  options: { id: string; name: string }[]
+  change: (value: string | null) => void
+}) {
+  const [search, setSearch] = useState('')
+  const query = search.trim().toLocaleLowerCase('ru')
+  const visible = options.filter(({ id, name }) => `${name} ${id}`.toLocaleLowerCase('ru').includes(query))
+  return (
+    <CatalogMenu label={label} active={value !== null} value={options.find(item => item.id === value)?.name}>
+      {close => <>
+        <input type="search" className="configurator-option-search" aria-label={`Поиск: ${label}`}
+          placeholder="Поиск" value={search} onChange={event => setSearch(event.target.value)} />
+        <button type="button" aria-pressed={value === null} onClick={() => {
+          change(null)
+          setSearch('')
+          close()
+        }}>Без ограничения</button>
+        {visible.map(item => (
+          <button type="button" key={item.id} aria-pressed={value === item.id} onClick={() => {
+            change(item.id)
+            setSearch('')
+            close()
+          }}>{item.name}</button>
+        ))}
+        {!visible.length && <small>Совпадений нет</small>}
+      </>}
+    </CatalogMenu>
+  )
+}
+
+function ReferenceMovieInfo({ movie }: { movie: MovieView }) {
+  return <>
+    {movie.poster ? <img src={movie.poster} alt="" loading="lazy" />
+      : <span className="configurator-poster-fallback">Нет постера</span>}
+    <div className="configurator-reference-info">
+      <strong>{movie.title}</strong>
+      <small>
+        {[movie.year, movie.mediaType === 'tv' ? 'Сериал' : null,
+          movie.personalRating === null ? null : `Моя оценка: ${movie.personalRating}/5`]
+          .filter(Boolean).join(' · ')}
+      </small>
+    </div>
+  </>
 }
 
 const configuratorCards = [
-  { id: 'wish', title: 'Пожелание', question: 'Какой фильм вы хотите посмотреть?' },
+  { id: 'wish', title: 'Пожелание', question: 'Что хотите посмотреть?' },
   {
     id: 'references',
-    title: 'Фильмы-ориентиры',
-    question: 'На какие просмотренные фильмы стоит ориентироваться?',
+    title: 'Ориентиры',
+    question: 'На какие фильмы ориентироваться?',
   },
   { id: 'genres', title: 'Жанры', question: 'Какие жанры учитывать?' },
   {
     id: 'constraints',
-    title: 'Дополнительные ограничения',
+    title: 'Ограничения',
     question: 'Есть ли дополнительные ограничения?',
   },
 ]
+
+const configuratorProfiles = [
+  {
+    option: 'usePersonalPreferences',
+    availability: 'personalPreferences',
+    label: 'Учитывать мои кинематографические предпочтения',
+    summaryLabel: 'Личные предпочтения',
+    unavailable: 'В просмотренном пока нет личных оценок, тегов или отзывов.',
+  },
+  {
+    option: 'useLibraryDnaProfile',
+    availability: 'libraryDnaProfile',
+    label: 'Учитывать DNA-профиль библиотеки',
+    summaryLabel: 'DNA-профиль библиотеки',
+    unavailable: 'В просмотренном пока нет доступных Movie DNA.',
+  },
+] as const
 
 function CineLibraryHero() {
   return (
@@ -178,11 +282,11 @@ function App() {
   const personDialogRef = useRef<HTMLDivElement>(null)
   const filmographyCloseButtonRef = useRef<HTMLButtonElement>(null)
   const filmographyReturnRef = useRef<{ row: HTMLButtonElement; scrollTop: number } | null>(null)
-  const [requestedMovieIds, setRequestedMovieIds] = useState<Set<number>>(
-    new Set(),
-  )
+  const personCloseButtonRef = useRef<HTMLButtonElement>(null)
+  const personOpenerRef = useRef<{ trigger: HTMLElement; dialog: HTMLElement | null; scrollTop: number } | null>(null)
   const [requestingMovieId, setRequestingMovieId] = useState<number | null>(null)
-  const [failedDownloadMovieId, setFailedDownloadMovieId] = useState<number | null>(null)
+  const requestInFlight = useRef(false)
+  const [downloadResult, setDownloadResult] = useState<{ tmdbId: number; success: boolean } | null>(null)
   const [enlargedImage, setEnlargedImage] = useState<{
     src: string
     alt: string
@@ -203,31 +307,52 @@ function App() {
   const [isLibraryImportRunning, setIsLibraryImportRunning] = useState(false)
   const [isStoppingLibraryImport, setIsStoppingLibraryImport] = useState(false)
   const [catalogRevision, setCatalogRevision] = useState(0)
+  const libraryHeading = useRef<HTMLHeadingElement>(null)
   const [configuratorStep, setConfiguratorStep] = useState(0)
+  const [visitedConfiguratorSteps, setVisitedConfiguratorSteps] = useState([0])
   const [configuratorWish, setConfiguratorWish] = useState('')
-  const [referenceSelections, setReferenceSelections] =
-    useState<ConfiguratorSelection<ReferenceRelation>[]>([])
-  const [genreSelections, setGenreSelections] =
-    useState<ConfiguratorSelection<PreferenceRelation>[]>([])
+  const [profileAvailability, setProfileAvailability] =
+    useState<RecommendationProfileAvailability | null>(null)
+  const [profileAvailabilityFailed, setProfileAvailabilityFailed] = useState(false)
+  const [profileChoices, setProfileChoices] = useState<Partial<RecommendationProfileOptions>>({})
+  const profilesLoading = profileAvailability === null && !profileAvailabilityFailed
+  const profileOptions: RecommendationProfileOptions = {
+    usePersonalPreferences: Boolean(profileAvailability?.personalPreferences)
+      && (profileChoices.usePersonalPreferences ?? true),
+    useLibraryDnaProfile: Boolean(profileAvailability?.libraryDnaProfile)
+      && (profileChoices.useLibraryDnaProfile ?? true),
+  }
+  const profileStatus = (profile: typeof configuratorProfiles[number]) => {
+    if (profilesLoading) return 'проверяем доступность'
+    if (profileAvailabilityFailed) return 'доступность не проверена'
+    if (!profileAvailability?.[profile.availability]) return 'данных пока нет'
+    return profileOptions[profile.option] ? 'учитывается' : 'выключено'
+  }
+  const [referenceSelections, setReferenceSelections] = useState<ReferenceSelection[]>([])
+  const [genreSelections, setGenreSelections] = useState<Partial<Record<number, GenreState>>>({})
+  const [genreDictionary, setGenreDictionary] = useState<TmdbGenreDictionary | null>(null)
+  const [genreLoadError, setGenreLoadError] = useState('')
+  const [genreLoadAttempt, setGenreLoadAttempt] = useState(0)
   const [configuratorSearch, setConfiguratorSearch] = useState('')
-  const [referenceGenre, setReferenceGenre] = useState('')
+  const [referenceFilters, setReferenceFilters] = useState(initialFilters)
   const [referenceSort, setReferenceSort] = useState<CatalogSort>('rating_desc')
-  const [genreCandidate, setGenreCandidate] = useState('')
-  const [genreCandidateRelation, setGenreCandidateRelation] =
-    useState<PreferenceRelation>('prefer')
-  const [configuratorConstraints, setConfiguratorConstraints] = useState({
-    yearFrom: '',
-    yearTo: '',
-    maxRuntimeMinutes: '',
-    country: '',
-    certification: '',
-    language: '',
-  })
+  const [referenceVisibleCount, setReferenceVisibleCount] = useState(referencePageSize)
+  const [configuratorConstraints, setConfiguratorConstraints] = useState(initialConstraints)
+  const [constraintOptions, setConstraintOptions] = useState<RecommendationConstraintOptions | null>(null)
+  const constraintPickers = useMemo(() => constraintOptions ? constraintChoices(constraintOptions) : null, [constraintOptions])
+  const [constraintLoadError, setConstraintLoadError] = useState('')
+  const [constraintLoadAttempt, setConstraintLoadAttempt] = useState(0)
   const [isConfiguratorSummary, setIsConfiguratorSummary] = useState(false)
   const [isEditingConfiguratorStep, setIsEditingConfiguratorStep] =
     useState(false)
-  const [configuratorNotice, setConfiguratorNotice] = useState('')
+  const recommendationOpener = useRef<HTMLButtonElement>(null)
+  const recommendationHeading = useRef<HTMLHeadingElement>(null)
+  const configuratorHeading = useRef<HTMLHeadingElement>(null)
+  const configuratorContent = useRef<HTMLDivElement>(null)
   const [recommendationCount, setRecommendationCount] = useState(5)
+  const [submittedRecommendation, setSubmittedRecommendation] = useState<RecommendationRequest | null>(null)
+  const recommendationSubmitting = useRef(false)
+  const recommendationAttempt = useRef<{ key: string; snapshot: string } | null>(null)
   const [recommendationResult, setRecommendationResult] =
     useState<RecommendationResponse | null>(null)
   const [isRecommending, setIsRecommending] = useState(false)
@@ -236,100 +361,23 @@ function App() {
     useState<RecommendationJobLog[]>([])
   const [isStoppingRecommendation, setIsStoppingRecommendation] = useState(false)
   const [recommendationError, setRecommendationError] = useState('')
-  const [isMediaSettingsOpen, setIsMediaSettingsOpen] = useState(false)
-  const [mediaRoot, setMediaRoot] = useState('')
-  const [mediaExclusions, setMediaExclusions] = useState<string[]>([])
-  const [mediaPicker, setMediaPicker] = useState<'root' | 'exclude' | null>(null)
-  const [mediaFolders, setMediaFolders] = useState<MediaFolders | null>(null)
-  const [isMediaSettingsBusy, setIsMediaSettingsBusy] = useState(false)
-  const [mediaSettingsMessage, setMediaSettingsMessage] = useState('')
-  const [isMediaSyncing, setIsMediaSyncing] = useState(false)
-  const [mediaSyncMessage, setMediaSyncMessage] = useState('')
-  const [mediaSyncLogs, setMediaSyncLogs] = useState<string[]>([])
-  const mediaSyncProgress = Number(mediaSyncLogs.findLast((line) => /^\[\d+(?:\.\d+)?%\]/.test(line))?.match(/^\[(\d+(?:\.\d+)?)%\]/)?.[1] ?? 0)
-  const mediaSyncLogList = useRef<HTMLOListElement>(null)
-  const followMediaSyncLogs = useRef(true)
-  useEffect(() => {
-    const list = mediaSyncLogList.current
-    if (list && followMediaSyncLogs.current) list.scrollTop = list.scrollHeight
-  }, [mediaSyncLogs])
-  const [mediaPending, setMediaPending] = useState<string[]>([])
+  const closeRecommendation = useCallback(() => {
+    setIsRecommendationOpen(false)
+    recommendationOpener.current?.focus({ preventScroll: true })
+  }, [])
   const movieCloseButtonRef = useRef<HTMLButtonElement>(null)
   const movieTriggerRef = useRef<HTMLElement | null>(null)
   const previewTimerRef = useRef<number | null>(null)
+  const previewOpenerRef = useRef<HTMLButtonElement | null>(null)
   const selectedMovieId = selectedMovie?.id
   const selectedMovieTmdbId = selectedMovie?.tmdbId ?? null
 
-  const openMediaSettings = async () => {
-    setIsMediaSettingsOpen(true)
-    setMediaRoot('')
-    setMediaExclusions([])
-    setMediaSettingsMessage('')
-    setIsMediaSettingsBusy(true)
-    try {
-      const settings = await getMediaSyncSettings()
-      setMediaRoot(settings.root)
-      setMediaExclusions(settings.excluded)
-    } catch (error) {
-      setMediaSettingsMessage(error instanceof Error ? error.message : 'Настройки недоступны.')
-    } finally {
-      setIsMediaSettingsBusy(false)
-    }
-  }
-
-  const loadMediaFolders = async (path: string | null) => {
-    setIsMediaSettingsBusy(true)
-    setMediaSettingsMessage('')
-    try {
-      setMediaFolders(await browseMediaFolders(path))
-    } catch (error) {
-      setMediaSettingsMessage(error instanceof Error ? error.message : 'Папка недоступна.')
-    } finally {
-      setIsMediaSettingsBusy(false)
-    }
-  }
-
-  const openMediaPicker = (mode: 'root' | 'exclude') => {
-    setMediaPicker(mode)
-    setMediaFolders(null)
-    void loadMediaFolders(mode === 'exclude' ? mediaRoot : null)
-  }
-
-  const saveMediaSettings = async (root: string, excluded: string[]) => {
-    setIsMediaSettingsBusy(true)
-    try {
-      const settings = await saveMediaSyncSettings({ root, excluded })
-      setMediaRoot(settings.root)
-      setMediaExclusions(settings.excluded)
-      setMediaPicker(null)
-      setMediaSettingsMessage('Настройки сохранены.')
-    } catch (error) {
-      setMediaSettingsMessage(error instanceof Error ? error.message : 'Не удалось сохранить настройки.')
-    } finally {
-      setIsMediaSettingsBusy(false)
-    }
-  }
-
-  const syncMedia = async () => {
-    setIsMediaSyncing(true)
-    setMediaSyncMessage('Проверяем папку медиатеки…')
-    setMediaSyncLogs([])
-    followMediaSyncLogs.current = true
-    setMediaPending([])
-    try {
-      const result = await runMediaSync(setMediaSyncLogs)
-      if (Object.keys(result.errors).length) {
-        setMediaSyncMessage(`Не удалось проверить папки: ${Object.keys(result.errors).join(', ')}.`)
-      } else {
-        setMediaSyncMessage(`Связано копий: ${result.matched}. Проверка наличия повторяется каждые 15 минут.`)
-        setMediaPending(result.pending)
-      }
-    } catch (error) {
-      setMediaSyncMessage(error instanceof Error ? error.message : 'Синхронизация не завершилась.')
-    } finally {
-      setCatalogRevision((revision) => revision + 1)
-      setIsMediaSyncing(false)
-    }
+  const showMediaStatus = (availability: string) => {
+    setWatchNotice(null)
+    setSearch('')
+    setFilters({ ...initialFilters, availability })
+    setIsMenuOpen(false)
+    requestAnimationFrame(() => libraryHeading.current?.focus())
   }
 
   const closeMovie = () => {
@@ -348,11 +396,7 @@ function App() {
   }
 
   const closePerson = () => {
-    if (previewTimerRef.current !== null) {
-      window.clearTimeout(previewTimerRef.current)
-      previewTimerRef.current = null
-    }
-    setFilmographyPreview(null)
+    closeFilmographyPreview(false)
     setSelectedPerson(null)
     setPersonDetails(null)
     setIsPersonLoading(false)
@@ -360,8 +404,13 @@ function App() {
   }
 
   const openPerson = (person: MovieCredit) => {
+    const trigger = document.activeElement
+    if (trigger instanceof HTMLElement) {
+      const dialog = trigger.closest<HTMLElement>('[role="dialog"]')
+      personOpenerRef.current = { trigger, dialog, scrollTop: dialog?.scrollTop ?? 0 }
+    }
     setBiographyExpanded(false)
-    setFilmographyPreview(null)
+    closeFilmographyPreview(false)
     setPersonDetails(null)
     setIsPersonLoading(person.personId !== null)
     setPersonError(
@@ -379,8 +428,7 @@ function App() {
   }
 
   const openFilmographyDetail = (row: HTMLButtonElement, work: FilmographyWork) => {
-    keepFilmographyPreviewOpen()
-    setFilmographyPreview(null)
+    closeFilmographyPreview(false)
     filmographyReturnRef.current = {
       row,
       scrollTop: personDialogRef.current?.scrollTop ?? 0,
@@ -388,84 +436,77 @@ function App() {
     setFilmographyDetail({ work, detailsUnavailable: false })
   }
 
-  const showFilmographyPreview = (
-    element: HTMLElement,
-    credit: PersonFilmographyItem,
-  ) => {
-    keepFilmographyPreviewOpen()
-    const bounds = element.getBoundingClientRect()
-    const width = Math.min(728, window.innerWidth - 32)
-    const left = Math.min(
-      Math.max(16, bounds.left),
-      window.innerWidth - width - 16,
-    )
-    const spaceAbove = bounds.top - 16
-    const spaceBelow = window.innerHeight - bounds.bottom - 16
-    const showAbove = spaceAbove >= 312 || spaceAbove >= spaceBelow
-    setFilmographyPreview({
-      title: credit.title,
-      originalTitle: credit.originalTitle,
-      year: credit.releaseYear,
-      poster: credit.posterUrl,
-      genres: credit.genres,
-      rating: credit.voteAverage,
-      overview: credit.overview ?? '',
-      inLibrary: credit.inLibrary,
-      availability: credit.availability,
-      mediaType: credit.mediaType,
-      tmdbMovieId: credit.tmdbMovieId,
-      top: showAbove ? undefined : bounds.bottom,
-      bottom: showAbove ? window.innerHeight - bounds.top : undefined,
-      maxHeight: showAbove ? spaceAbove : spaceBelow,
-      left,
-      width,
-    })
-  }
-
-  const hoverFilmographyItem = (
-    element: HTMLElement,
-    credit: PersonFilmographyItem,
-  ) => {
-    keepFilmographyPreviewOpen()
-    if (!filmographyPreview) {
-      showFilmographyPreview(element, credit)
-    } else if (
-      filmographyPreview.tmdbMovieId !== credit.tmdbMovieId ||
-      filmographyPreview.mediaType !== credit.mediaType
-    ) {
-      previewTimerRef.current = window.setTimeout(() => {
-        showFilmographyPreview(element, credit)
-      }, 240)
-    }
-  }
-
-  const scheduleFilmographyPreviewClose = () => {
-    keepFilmographyPreviewOpen()
-    previewTimerRef.current = window.setTimeout(() => {
-      setFilmographyPreview(null)
-      previewTimerRef.current = null
-    }, 240)
-  }
-
-  const keepFilmographyPreviewOpen = () => {
+  const clearPreviewTimer = useCallback(() => {
     if (previewTimerRef.current !== null) {
       window.clearTimeout(previewTimerRef.current)
       previewTimerRef.current = null
     }
+  }, [])
+
+  const closeFilmographyPreview = useCallback((restoreFocus: boolean) => {
+    clearPreviewTimer()
+    setFilmographyPreview(null)
+    if (restoreFocus) previewOpenerRef.current?.focus({ preventScroll: true })
+    previewOpenerRef.current = null
+  }, [clearPreviewTimer])
+
+  useEffect(() => clearPreviewTimer, [clearPreviewTimer])
+
+  const hoverFilmographyItem = (anchor: HTMLElement, work: PersonFilmographyItem) => {
+    if (filmographyPreview?.manual) return
+    clearPreviewTimer()
+    if (filmographyPreview?.anchor === anchor) return
+    previewTimerRef.current = window.setTimeout(() => {
+      if (anchor.isConnected) setFilmographyPreview({ anchor, work, manual: false, documentary: work.documentary })
+    }, 550)
   }
 
-  const previewWorkId = filmographyPreview?.tmdbMovieId
-  const previewMediaType = filmographyPreview?.mediaType
+  const scheduleFilmographyPreviewClose = () => {
+    if (filmographyPreview?.manual) return
+    clearPreviewTimer()
+    previewTimerRef.current = window.setTimeout(() => closeFilmographyPreview(false), 250)
+  }
+
+  const openFilmographyPreview = (
+    anchor: HTMLElement,
+    opener: HTMLButtonElement,
+    work: PersonFilmographyItem,
+  ) => {
+    clearPreviewTimer()
+    if (filmographyPreview?.manual && filmographyPreview.anchor === anchor) {
+      closeFilmographyPreview(true)
+      return
+    }
+    previewOpenerRef.current = opener
+    setFilmographyPreview({ anchor, work, manual: true, documentary: work.documentary })
+  }
+
+  const previewWorkId = filmographyPreview?.work.tmdbMovieId
+  const previewMediaType = filmographyPreview?.work.mediaType
   const previewNeedsDetails = filmographyPreview !== null && (
-    !filmographyPreview.overview || filmographyPreview.genres.length === 0
+    !filmographyPreview.work.overview || filmographyPreview.work.genres.length === 0
   )
 
   const filmographyDetailOpen = filmographyDetail !== null
+  const personOpen = selectedPerson !== null
   const detailMediaType = filmographyDetail?.work.mediaType
   const detailWorkId = filmographyDetail?.work.tmdbMovieId
   const detailNeedsData = filmographyDetail !== null && (
     !filmographyDetail.work.overview || filmographyDetail.work.genres.length === 0
   )
+
+  useLayoutEffect(() => {
+    if (personOpen) {
+      personCloseButtonRef.current?.focus()
+      return
+    }
+    const opener = personOpenerRef.current
+    if (opener) {
+      if (opener.dialog) opener.dialog.scrollTop = opener.scrollTop
+      opener.trigger.focus({ preventScroll: true })
+      personOpenerRef.current = null
+    }
+  }, [personOpen])
 
   useLayoutEffect(() => {
     if (filmographyDetailOpen) {
@@ -515,32 +556,29 @@ function App() {
   useEffect(() => {
     if (previewWorkId === undefined || !previewMediaType || !previewNeedsDetails) return
     const controller = new AbortController()
-    const timeout = window.setTimeout(() => {
-      loadFilmographyWork(previewMediaType, previewWorkId, controller.signal)
-        .then((work) => {
-          if (controller.signal.aborted) return
-          setFilmographyPreview((preview) => {
-            if (preview?.tmdbMovieId !== work.tmdbMovieId || preview.mediaType !== work.mediaType) {
-              return preview
-            }
-            return {
-              ...preview,
-              genres: preview.genres.length > 0 ? preview.genres : work.genres,
-              overview: preview.overview || work.overview || '',
-              poster: preview.poster ?? work.posterUrl,
-              rating: preview.rating ?? work.voteAverage,
-              year: preview.year ?? work.releaseYear,
-            }
-          })
+    loadFilmographyWork(previewMediaType, previewWorkId, controller.signal)
+      .then((work) => {
+        if (controller.signal.aborted) return
+        setFilmographyPreview((preview) => {
+          if (preview?.work.tmdbMovieId !== work.tmdbMovieId || preview.work.mediaType !== work.mediaType) return preview
+          const row = preview.work
+          return {
+            ...preview,
+            work: {
+              ...row,
+              genres: row.genres.length ? row.genres : work.genres,
+              overview: row.overview || work.overview,
+              posterUrl: row.posterUrl ?? work.posterUrl,
+              voteAverage: row.voteAverage ?? work.voteAverage,
+              releaseYear: row.releaseYear ?? work.releaseYear,
+            },
+          }
         })
-        .catch(() => {
-          // Keep the filmography row's data when additional details are unavailable.
-        })
-    }, 500)
-    return () => {
-      window.clearTimeout(timeout)
-      controller.abort()
-    }
+      })
+      .catch(() => {
+        // Keep the information already provided by the list.
+      })
+    return () => controller.abort()
   }, [previewMediaType, previewNeedsDetails, previewWorkId])
 
   useEffect(() => {
@@ -568,65 +606,101 @@ function App() {
   }, [])
 
   useEffect(() => {
+    if (!isRecommendationOpen) return
     const controller = new AbortController()
-    loadDownloadRequests(controller.signal)
-      .then((requests) => {
-        setRequestedMovieIds(
-          new Set(requests.map((request) => request.tmdbMovieId)),
-        )
+    loadRecommendationProfileAvailability(controller.signal)
+      .then((availability) => {
+        if (!controller.signal.aborted) setProfileAvailability(availability)
       })
-      .catch((requestError: unknown) => {
-        if (requestError instanceof DOMException && requestError.name === 'AbortError') {
-          return
-        }
-        setError('Не удалось загрузить запросы на загрузку.')
+      .catch(() => {
+        if (!controller.signal.aborted) setProfileAvailabilityFailed(true)
       })
     return () => controller.abort()
-  }, [])
+  }, [isRecommendationOpen])
+
+  useLayoutEffect(() => {
+    if (!isRecommendationOpen) return
+    if (configuratorContent.current) configuratorContent.current.scrollTop = 0
+    const heading = configuratorHeading.current ?? recommendationHeading.current
+    heading?.focus({ preventScroll: true })
+  }, [isRecommendationOpen, configuratorStep, isConfiguratorSummary, recommendationResult])
+
+  useEffect(() => {
+    if (!isRecommendationOpen || isConfiguratorSummary || configuratorStep !== 2 || genreDictionary) return
+    const controller = new AbortController()
+    loadTmdbGenres(controller.signal)
+      .then((dictionary) => {
+        if (!controller.signal.aborted) {
+          setGenreDictionary(dictionary)
+          setGenreLoadError('')
+        }
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) {
+          setGenreLoadError(error instanceof Error ? error.message : 'Не удалось загрузить справочник жанров TMDB')
+        }
+      })
+    return () => controller.abort()
+  }, [isRecommendationOpen, isConfiguratorSummary, configuratorStep, genreDictionary, genreLoadAttempt])
+
+  useEffect(() => {
+    if (!isRecommendationOpen || isConfiguratorSummary || configuratorStep !== 3 || constraintOptions) return
+    const controller = new AbortController()
+    loadRecommendationConstraintOptions(controller.signal)
+      .then(options => {
+        if (!controller.signal.aborted) {
+          setConstraintOptions(options)
+          setConstraintLoadError('')
+        }
+      })
+      .catch(error => {
+        if (!controller.signal.aborted) {
+          setConstraintLoadError(error instanceof Error ? error.message : 'Не удалось загрузить справочники TMDB')
+        }
+      })
+    return () => controller.abort()
+  }, [isRecommendationOpen, isConfiguratorSummary, configuratorStep, constraintOptions, constraintLoadAttempt])
 
   useEffect(() => {
     if (!recommendationJobId) return
-    let isActive = true
+    const controller = new AbortController()
+    let timer: number | undefined
 
     const poll = async () => {
       try {
-        const job = await loadRecommendationJob(recommendationJobId)
-        if (!isActive) return
+        const job = await loadRecommendationJob(recommendationJobId, controller.signal)
+        if (controller.signal.aborted) return
         setRecommendationLogs(job.logs)
+        setRecommendationError('')
         if (job.status === 'completed' && job.result) {
           setRecommendationResult(job.result)
-          setIsRecommending(false)
-          setIsStoppingRecommendation(false)
-          setRecommendationJobId(null)
-        } else if (job.status === 'failed') {
-          setRecommendationError(job.error || 'Подбор завершился с ошибкой')
-          setIsRecommending(false)
-          setIsStoppingRecommendation(false)
-          setRecommendationJobId(null)
+        } else if (job.status === 'failed' || job.status === 'completed') {
+          setRecommendationError(job.error || 'Подбор завершился без результата')
         } else if (job.status === 'cancelled') {
           setRecommendationError('Подбор остановлен пользователем.')
-          setIsRecommending(false)
-          setIsStoppingRecommendation(false)
-          setRecommendationJobId(null)
+        } else {
+          timer = window.setTimeout(() => void poll(), 1000)
+          return
         }
       } catch (requestError) {
-        if (!isActive) return
-        setRecommendationError(
-          requestError instanceof Error
-            ? requestError.message
-            : 'Не удалось получить состояние подбора',
-        )
-        setIsRecommending(false)
-        setIsStoppingRecommendation(false)
-        setRecommendationJobId(null)
+        if (controller.signal.aborted) return
+        if (!(requestError instanceof RecommendationApiError) || requestError.status !== 404) {
+          setRecommendationError('Не удалось получить состояние подбора. Повторяем проверку.')
+          timer = window.setTimeout(() => void poll(), 2000)
+          return
+        }
+        setRecommendationError('Задача подбора больше недоступна. Можно запустить подбор заново.')
       }
+      recommendationAttempt.current = null
+      setIsRecommending(false)
+      setIsStoppingRecommendation(false)
+      setRecommendationJobId(null)
     }
 
     void poll()
-    const timer = window.setInterval(() => void poll(), 1000)
     return () => {
-      isActive = false
-      window.clearInterval(timer)
+      controller.abort()
+      window.clearTimeout(timer)
     }
   }, [recommendationJobId])
 
@@ -736,7 +810,7 @@ function App() {
         } else if (selectedMovie) {
           closeMovie()
         } else if (isRecommendationOpen) {
-          setIsRecommendationOpen(false)
+          closeRecommendation()
         } else if (isLibraryImportOpen) {
           setIsLibraryImportOpen(false)
         }
@@ -755,6 +829,7 @@ function App() {
     enlargedImage,
     filmographyDetailOpen,
     isRecommendationOpen,
+    closeRecommendation,
     isLibraryImportOpen,
     isMenuOpen,
   ])
@@ -762,141 +837,159 @@ function App() {
   const movieDownloadAction = selectedMovieTmdbId === null || selectedMovie?.availability === 'available'
     ? 'hidden'
     : requestingMovieId === null ? 'enabled' : 'disabled'
-  const normalizedReferenceSearch = configuratorSearch
-    .trim()
-    .toLocaleLowerCase('ru')
-  const referenceSearchTokens = normalizedReferenceSearch
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter(Boolean)
-  const referenceResults = normalizedReferenceSearch || referenceGenre
-    ? knownMovies
-      .filter((movie) => {
-        const searchable = `${movie.title} ${movie.originalTitle} ${movie.people
-          .map((person) => `${person.displayName} ${person.canonicalName}`)
-          .join(' ')}`
-          .toLocaleLowerCase('ru')
-        return referenceSearchTokens.every((token) => searchable.includes(token))
-          && (!referenceGenre || movie.genres.includes(referenceGenre))
-      })
-      .sort((left, right) => compareMovies(left, right, referenceSort))
-      .slice(0, 12)
-    : []
+  const watchedLibrary = useMemo(() => knownMovies.filter(movie => movie.inLibrary && movie.watched), [knownMovies])
+  const referenceGenres = useMemo(() => [...new Set(watchedLibrary.flatMap(movie => movie.genres))]
+    .sort((left, right) => left.localeCompare(right, 'ru')), [watchedLibrary])
+  const referenceResults = useMemo(() => watchedLibrary
+    .filter(movie => matchesCatalog(movie, referenceFilters, configuratorSearch))
+    .sort((left, right) => compareMovies(left, right, referenceSort)),
+  [watchedLibrary, referenceFilters, configuratorSearch, referenceSort])
+  const recommendationGenres = useMemo(() => {
+    const byId = new Map<number, { id: number; name: string; types: ('movie' | 'tv')[] }>()
+    for (const type of ['movie', 'tv'] as const) {
+      for (const genre of genreDictionary?.[type] ?? []) {
+        const existing = byId.get(genre.id)
+        if (existing) existing.types.push(type)
+        else byId.set(genre.id, { ...genre, types: [type] })
+      }
+    }
+    return [...byId.values()].sort((left, right) => compareCatalogNames(left.name, right.name) || left.id - right.id)
+  }, [genreDictionary])
+  const countryName = (code: string) => regionNames.of(code) ?? constraintOptions?.countries[code] ?? code
+  const languageName = (code: string) => languageNames.of(code) ?? constraintOptions?.languages[code] ?? code
+  const constraints: RecommendationConstraints = {
+    ...configuratorConstraints,
+    yearFrom: configuratorConstraints.yearFrom ? Number(configuratorConstraints.yearFrom) : null,
+    yearTo: configuratorConstraints.yearTo ? Number(configuratorConstraints.yearTo) : null,
+  }
+  const { yearFrom, yearTo, category, country, originalLanguage, ageRating, minTmdbRating, allowPreviouslyWatched } = constraints
+  const visibleRecommendationGenres = useMemo(() => {
+    if (!category) return recommendationGenres
+    if (category !== 'doc') {
+      return recommendationGenres.filter(genre => genre.types.includes(category) && (category !== 'movie' || genre.id !== 99))
+    }
+    const documentaryFilter = { ...initialFilters, category }
+    const documentaryGenres = new Set(knownMovies
+      .filter(movie => matchesCatalog(movie, documentaryFilter, ''))
+      .flatMap(movie => movie.genres.map(name => `${movie.mediaType}:${name.trim().toLocaleLowerCase('ru')}`)))
+    return recommendationGenres.filter(genre =>
+      genre.id === 99 || genre.types.some(type => documentaryGenres.has(`${type}:${genre.name.trim().toLocaleLowerCase('ru')}`)))
+  }, [category, knownMovies, recommendationGenres])
+  const activeGenres = visibleRecommendationGenres.flatMap(genre => {
+    const state = genreStates.find(item => item.id === genreSelections[genre.id])
+    return state && state.id !== 'ignore' ? [{ ...genre, state }] : []
+  })
+  const hiddenGenreCount = Object.keys(genreSelections).length - activeGenres.length
+  const requiredGenres = activeGenres.filter(genre => genre.state.id === 'require')
+  const eligibleTypes = (['movie', 'tv'] as const).filter(type =>
+    (category !== 'movie' && category !== 'tv' || type === category)
+    && requiredGenres.every(genre => genre.types.includes(type)))
+  const genreConflict = !eligibleTypes.length
+    || (category === 'doc' && genreSelections[99] === 'exclude')
+    ? 'Жанры несовместимы с выбранной категорией или друг с другом.' : ''
+  const supportedAgeRating = (ratingCountry: string, rating: string) =>
+    !constraintOptions?.certificationsByType || eligibleTypes.some(type =>
+      constraintOptions.certificationsByType?.[type][ratingCountry]?.includes(rating))
+  const visibleAgeRatings = constraintPickers?.ageRatings.filter(option =>
+    supportedAgeRating(option.country, option.rating) || (option.country === ageRating?.country && option.rating === ageRating.rating))
+  const constraintValues = [
+    category && categoryNames[category],
+    yearFrom !== null && `Год выпуска от: ${yearFrom}`,
+    yearTo !== null && `Год выпуска до: ${yearTo}`,
+    country && `Страна производства: ${countryName(country)}`,
+    originalLanguage && `Оригинальный язык: ${languageName(originalLanguage)}`,
+    ageRating && `Возрастной рейтинг: ${countryName(ageRating.country)} · ${ageRating.rating}`,
+    minTmdbRating !== null && `Рейтинг TMDB от: ${minTmdbRating.toLocaleString('ru-RU')}`,
+  ].filter((value): value is string => typeof value === 'string')
+  const hasCriteria = Boolean(configuratorWish.trim() || referenceSelections.length || activeGenres.length
+    || constraintValues.length || profileOptions.usePersonalPreferences || profileOptions.useLibraryDnaProfile)
+  const yearError = [yearFrom, yearTo].some(year => year !== null && (!Number.isInteger(year) || year < 1888 || year > 2200))
+    ? 'Укажите целый год от 1888 до 2200.'
+    : yearFrom !== null && yearTo !== null && yearFrom > yearTo
+      ? 'Начальный год должен быть раньше конечного или совпадать с ним.'
+      : ''
+  const constraintError = yearError || (!genreConflict && ageRating && !supportedAgeRating(ageRating.country, ageRating.rating)
+    ? 'Возрастной рейтинг несовместим с выбранной категорией или жанрами.' : '')
+  const canSubmitRecommendation = !profilesLoading && !genreConflict && !constraintError && hasCriteria
 
-  const updateSelection = <Relation extends string,>(
-    current: ConfiguratorSelection<Relation>[],
-    id: string,
-    label: string,
-    relation: Relation | '',
-  ) => {
-    if (!relation) return current.filter((item) => item.id !== id)
-    const existing = current.some((item) => item.id === id)
-    return existing
-      ? current.map((item) => item.id === id ? { ...item, relation } : item)
-      : [...current, { id, label, relation }]
+  const changeRecommendationCategory = (value: string) => {
+    setConfiguratorConstraints(current => ({
+      ...current, category: value === 'movie' || value === 'doc' || value === 'tv' ? value : null,
+    }))
+  }
+
+  const changeReference = (id: string, values: Partial<Pick<ReferenceSelection, 'relation' | 'note'>>) => {
+    setReferenceSelections(current => current.map(item => referenceKey(item) === id ? { ...item, ...values } : item))
   }
 
   const getConfiguratorValues = (step: number): string[] => {
     if (step === 0) return configuratorWish.trim() ? [configuratorWish.trim()] : []
     if (step === 1) {
-      return referenceSelections.map((item) =>
-        `${item.relation === 'similar' ? 'Похожее на' : 'Не похожее на'}: ${item.label}`,
-      )
+      return referenceSelections.map(({ movie, relation, note }) => [
+        `${relation === 'similar' ? 'Похожее на' : 'Не похожее на'}: ${movie.title} (${movie.year})`,
+        note.trim(),
+      ].filter(Boolean).join(' — '))
     }
     if (step === 2) {
-      const labels: Record<PreferenceRelation, string> = {
-        prefer: 'Желательно',
-        require: 'Обязательно',
-        exclude: 'Исключить',
-      }
-      return genreSelections.map((item) => `${labels[item.relation]}: ${item.label}`)
+      return activeGenres.map(({ name, state }) => `${state.label}: ${name}`)
     }
-    return [
-      configuratorConstraints.yearFrom
-        ? `Год выпуска от: ${configuratorConstraints.yearFrom}`
-        : '',
-      configuratorConstraints.yearTo
-        ? `Год выпуска до: ${configuratorConstraints.yearTo}`
-        : '',
-      configuratorConstraints.maxRuntimeMinutes
-        ? `Продолжительность до: ${configuratorConstraints.maxRuntimeMinutes} минут`
-        : '',
-      configuratorConstraints.country
-        ? `Страна: ${configuratorConstraints.country}`
-        : '',
-      configuratorConstraints.certification
-        ? `Возрастной рейтинг: ${configuratorConstraints.certification}`
-        : '',
-      configuratorConstraints.language
-        ? `Язык: ${configuratorConstraints.language}`
-        : '',
-    ].filter(Boolean)
+    return constraintValues
   }
 
   const clearConfiguratorCard = (step: number) => {
     if (step === 0) setConfiguratorWish('')
     if (step === 1) setReferenceSelections([])
-    if (step === 2) setGenreSelections([])
-    if (step === 3) {
-      setConfiguratorConstraints({
-        yearFrom: '',
-        yearTo: '',
-        maxRuntimeMinutes: '',
-        country: '',
-        certification: '',
-        language: '',
-      })
-    }
+    if (step === 2) setGenreSelections({})
+    if (step === 3) setConfiguratorConstraints(initialConstraints)
+  }
+
+  const goToConfiguratorStep = (step: number, editing = false) => {
+    setConfiguratorStep(step)
+    setVisitedConfiguratorSteps((visited) => visited.includes(step) ? visited : [...visited, step])
+    setIsEditingConfiguratorStep(editing)
+    setIsConfiguratorSummary(false)
+  }
+
+  const showConfiguratorSummary = () => {
+    setIsEditingConfiguratorStep(false)
+    setIsConfiguratorSummary(true)
   }
 
   const finishConfiguratorCard = () => {
-    setConfiguratorNotice('')
-    setConfiguratorSearch('')
-    if (isEditingConfiguratorStep) {
-      setIsEditingConfiguratorStep(false)
-      setIsConfiguratorSummary(true)
-      return
+    if (isEditingConfiguratorStep || configuratorStep === configuratorCards.length - 1) {
+      showConfiguratorSummary()
+    } else {
+      goToConfiguratorStep(configuratorStep + 1)
     }
-    if (configuratorStep === configuratorCards.length - 1) {
-      setIsConfiguratorSummary(true)
-      return
-    }
-    setConfiguratorStep((currentStep) => currentStep + 1)
-  }
-
-  const skipConfiguratorCard = () => {
-    clearConfiguratorCard(configuratorStep)
-    finishConfiguratorCard()
-  }
-
-  const editConfiguratorCard = (step: number) => {
-    setConfiguratorStep(step)
-    setIsEditingConfiguratorStep(true)
-    setIsConfiguratorSummary(false)
-    setConfiguratorNotice('')
-    setConfiguratorSearch('')
   }
 
   const submitRecommendationRequest = async () => {
+    if (isRecommending || recommendationSubmitting.current || !canSubmitRecommendation) return
+    recommendationSubmitting.current = true
     setIsRecommending(true)
     setIsStoppingRecommendation(false)
     setRecommendationError('')
-    setConfiguratorNotice('')
     setRecommendationLogs([])
     try {
-      const answers = configuratorCards.map((card, index) => {
-        const values = getConfiguratorValues(index)
-        return {
-          cardId: card.id,
-          title: card.title,
-          values,
-          skipped: values.length === 0,
-        }
-      })
-      const references = referenceSelections.flatMap((selection) => {
-        const movie = knownMovies.find((item) => String(item.id) === selection.id)
-        return movie?.tmdbId ? [{ tmdbId: movie.tmdbId, relation: selection.relation }] : []
-      })
-      const job = await startRecommendationJob(answers, recommendationCount, references)
+      const references = referenceSelections.map(({ mediaType, tmdbId, relation, note }) => ({
+        mediaType, tmdbId, relation, note: note.trim() || undefined,
+      }))
+      const genres = { required: [] as number[], preferred: [] as number[], excluded: [] as number[] }
+      for (const { id, state } of activeGenres) {
+        if (state.id === 'require') genres.required.push(id)
+        if (state.id === 'prefer') genres.preferred.push(id)
+        if (state.id === 'exclude') genres.excluded.push(id)
+      }
+      const snapshot: RecommendationRequest = {
+        wish: configuratorWish.trim(), ...profileOptions,
+        references, genres, constraints, limit: recommendationCount,
+      }
+      const serialized = JSON.stringify(snapshot)
+      if (recommendationAttempt.current?.snapshot !== serialized) {
+        recommendationAttempt.current = { key: crypto.randomUUID(), snapshot: serialized }
+      }
+      const job = await startRecommendationJob(snapshot, recommendationAttempt.current.key)
+      setSubmittedRecommendation(snapshot)
       setRecommendationJobId(job.jobId)
       setRecommendationLogs(job.logs)
     } catch (requestError) {
@@ -906,6 +999,8 @@ function App() {
           : 'Не удалось подобрать фильмы',
       )
       setIsRecommending(false)
+    } finally {
+      recommendationSubmitting.current = false
     }
   }
 
@@ -1029,21 +1124,17 @@ function App() {
   }
 
   const submitDownloadRequest = async (tmdbMovieId: number) => {
-    if (requestingMovieId !== null) {
-      return
-    }
+    if (requestInFlight.current) return
+    requestInFlight.current = true
     setRequestingMovieId(tmdbMovieId)
-    setFailedDownloadMovieId(null)
+    setDownloadResult(null)
     try {
-      const [result] = await requestMoviesByTmdb([tmdbMovieId])
-      setRequestedMovieIds((currentIds) => {
-        const nextIds = new Set(currentIds)
-        nextIds.add(result.downloadRequest.tmdbMovieId)
-        return nextIds
-      })
+      await requestMoviesByTmdb([tmdbMovieId])
+      setDownloadResult({ tmdbId: tmdbMovieId, success: true })
     } catch {
-      setFailedDownloadMovieId(tmdbMovieId)
+      setDownloadResult({ tmdbId: tmdbMovieId, success: false })
     } finally {
+      requestInFlight.current = false
       setRequestingMovieId(null)
     }
   }
@@ -1108,77 +1199,6 @@ function App() {
         </nav>
       </aside>
 
-      {isMediaSettingsOpen && (
-        <div className="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="media-settings-title"
-          onClick={() => setIsMediaSettingsOpen(false)}>
-          <section className="settings-modal" onClick={(event) => event.stopPropagation()}>
-            <button type="button" className="movie-modal-close" aria-label="Закрыть настройки медиатеки"
-              onClick={() => setIsMediaSettingsOpen(false)}>×</button>
-            <h2 id="media-settings-title">Синхронизация медиатеки</h2>
-            <div className="media-sync-settings">
-              <p>{mediaRoot || 'Папка медиатеки не подключена'}</p>
-              <button type="button" className="library-import-button" disabled={isMediaSettingsBusy} onClick={() => openMediaPicker('root')}>
-                {mediaRoot ? 'Сменить папку' : 'Подключить папку'}
-              </button>
-              {mediaRoot && (
-                <>
-                  <button type="button" disabled={isMediaSettingsBusy} onClick={() => void saveMediaSettings('', [])}>Отключить папку</button>
-                  <button type="button" disabled={isMediaSettingsBusy} onClick={() => openMediaPicker('exclude')}>Добавить исключение</button>
-                  {mediaExclusions.map((path) => (
-                    <div className="media-folder-exclusion" key={path}>
-                      <span>{path}</span>
-                      <button type="button" disabled={isMediaSettingsBusy} aria-label={`Вернуть папку в обход: ${path}`}
-                        onClick={() => void saveMediaSettings(mediaRoot, mediaExclusions.filter((item) => item !== path))}>Убрать исключение</button>
-                    </div>
-                  ))}
-                </>
-              )}
-              <span role="status">{mediaSettingsMessage}</span>
-              <button type="button" className="library-import-button" disabled={!mediaRoot || isMediaSettingsBusy || isMediaSyncing}
-                onClick={() => { setIsMediaSettingsOpen(false); void syncMedia() }}>Запустить синхронизацию</button>
-            </div>
-          </section>
-        </div>
-      )}
-
-      {mediaPicker && (
-        <dialog className="media-folder-picker" aria-labelledby="media-picker-title"
-          ref={(element) => { if (element && !element.open) element.showModal() }}
-          onCancel={(event) => { event.preventDefault(); if (!isMediaSettingsBusy) setMediaPicker(null) }}>
-          <h2 id="media-picker-title">{mediaPicker === 'exclude' ? 'Выберите папку для исключения' : 'Выберите папку медиатеки'}</h2>
-          <div className="media-folder-address">
-            <button type="button" aria-label="На уровень выше" title="На уровень выше"
-              disabled={isMediaSettingsBusy || !mediaFolders?.path || (mediaPicker === 'exclude' && mediaFolders.path === mediaRoot)}
-              onClick={() => void loadMediaFolders(mediaFolders?.parent ?? null)}>↑</button>
-            <p title={mediaFolders?.path ?? undefined}>{mediaFolders?.path ?? 'Этот компьютер'}</p>
-          </div>
-          <div className="media-folder-list" aria-label="Доступные папки" aria-busy={isMediaSettingsBusy}>
-            {mediaFolders?.folders.map((folder) => (
-              <button type="button" className="media-folder-row" key={folder.path} disabled={isMediaSettingsBusy}
-                onClick={() => void loadMediaFolders(folder.path)}>
-                <span className={mediaFolders.path ? 'media-folder-icon' : 'media-drive-icon'} aria-hidden="true" />
-                <span>{folder.name}</span>
-                <span className="media-folder-arrow" aria-hidden="true">›</span>
-              </button>
-            ))}
-            {mediaFolders?.folders.length === 0 && !isMediaSettingsBusy && <p>В этой папке нет подпапок.</p>}
-            {isMediaSettingsBusy && <p role="status">Открываем папку…</p>}
-            {mediaSettingsMessage && <p role="status">{mediaSettingsMessage}</p>}
-          </div>
-          <div className="configurator-actions">
-            <button type="button" className="configurator-secondary" disabled={isMediaSettingsBusy}
-              onClick={() => setMediaPicker(null)}>Отмена</button>
-            <button type="button" className="configurator-primary"
-              disabled={isMediaSettingsBusy || !mediaFolders?.path || (mediaPicker === 'exclude' && mediaFolders.path === mediaRoot)}
-              onClick={() => {
-                const path = mediaFolders?.path
-                if (!path) return
-                if (mediaPicker === 'root') void saveMediaSettings(path, path === mediaRoot ? mediaExclusions : [])
-                else void saveMediaSettings(mediaRoot, [...new Set([...mediaExclusions, path])])
-              }}>{mediaPicker === 'root' ? 'Выбрать папку' : 'Исключить папку'}</button>
-          </div>
-        </dialog>
-      )}
 
       <main className="main-content">
         <header className="topbar">
@@ -1210,57 +1230,26 @@ function App() {
             >
               Добавить фильмы
             </button>
-            <button type="button" className="library-import-button" disabled={isMediaSyncing} onClick={() => void openMediaSettings()}>
-              {isMediaSyncing ? 'Синхронизация…' : 'Синхронизация медиатеки'}
-            </button>
+            <MediaSyncDialog onCatalogRefresh={() => setCatalogRevision((revision) => revision + 1)}
+              onSelectStatus={showMediaStatus} />
             <button
+              ref={recommendationOpener}
               className="add-button"
               onClick={() => {
-                if (isRecommending) {
-                  setIsConfiguratorSummary(true)
-                } else if (!recommendationResult) {
-                  setRecommendationError('')
-                  setRecommendationLogs([])
-                  setConfiguratorStep(0)
-                  setIsConfiguratorSummary(false)
-                }
+                setProfileAvailability(null)
+                setProfileAvailabilityFailed(false)
                 setIsRecommendationOpen(true)
               }}
             >
               Подобрать фильмы
             </button>
           </div>
-          {mediaSyncMessage && <p className="media-sync-message" role="status">{mediaSyncMessage}</p>}
-          {(isMediaSyncing || mediaSyncLogs.length > 0) && (
-            <section className="media-sync-message" aria-label="Ход синхронизации">
-              <label htmlFor="media-sync-progress">Ход синхронизации: {isMediaSyncing && mediaSyncProgress === 0 ? 'обход папок' : `${mediaSyncProgress.toLocaleString('ru-RU')}%`}</label>
-              <progress id="media-sync-progress" max={100} value={isMediaSyncing && mediaSyncProgress === 0 ? undefined : mediaSyncProgress} style={{ width: '100%' }} />
-              {isMediaSyncing && mediaSyncLogs.length > 0 && (
-                <p>{mediaSyncLogs.at(-1)?.replace(/^\[\d+(?:\.\d+)?%\]\s*/, '')}</p>
-              )}
-              <details open>
-                <summary>Журнал выполнения</summary>
-                <ol ref={mediaSyncLogList} style={{ maxHeight: '16rem', overflowY: 'auto' }} onScroll={(event) => {
-                  const list = event.currentTarget
-                  followMediaSyncLogs.current = list.scrollHeight - list.scrollTop - list.clientHeight < 12
-                }}>
-                  {mediaSyncLogs.map((line, index) => <li key={index}>{line}</li>)}
-                </ol>
-              </details>
-            </section>
-          )}
-          {mediaPending.length > 0 && (
-            <details className="media-sync-message">
-              <summary>Требуют проверки: {mediaPending.length}</summary>
-              <ul>{mediaPending.map((name, index) => <li key={`${name}-${index}`}>{name}</li>)}</ul>
-            </details>
-          )}
         </section>
 
         <section className="content-section">
           <div className="section-heading">
             <div>
-              <h2>Моя библиотека</h2>
+              <h2 ref={libraryHeading} tabIndex={-1}>Моя библиотека</h2>
 
               {!isLoading && <p aria-live="polite">Найдено: {movies.length} из {knownMovies.length}</p>}
             </div>
@@ -1497,7 +1486,7 @@ function App() {
       {isRecommendationOpen && (
         <div
           className="recommendation-overlay"
-          onClick={() => setIsRecommendationOpen(false)}
+          onClick={closeRecommendation}
         >
           <section
             className={`recommendation-modal ${
@@ -1507,103 +1496,138 @@ function App() {
             aria-modal="true"
             aria-labelledby="recommendation-title"
             onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key !== 'Tab' || event.defaultPrevented) return
+              const focusable = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+                'button, input, select, textarea, a[href], [tabindex]',
+              )).filter(element => element.tabIndex >= 0 && !element.matches(':disabled')
+                && element.getClientRects().length > 0 && getComputedStyle(element).visibility === 'visible')
+              const first = focusable[0]
+              const last = focusable.at(-1)
+              const boundary = event.shiftKey ? first : last
+              const next = event.shiftKey ? last : first
+              if (next && document.activeElement === boundary) {
+                event.preventDefault()
+                next.focus()
+              }
+            }}
           >
             <button
               type="button"
               className="movie-modal-close"
-              onClick={() => setIsRecommendationOpen(false)}
+              onClick={closeRecommendation}
               aria-label="Закрыть подбор фильмов"
             >
               ×
             </button>
 
             <header className="recommendation-header">
-              <span className="eyebrow">ИНТЕЛЛЕКТУАЛЬНЫЙ ПОДБОР</span>
-              <h2 id="recommendation-title">
-                {recommendationResult
-                  ? 'Рекомендации'
-                  : isConfiguratorSummary
-                    ? 'Сводка запроса'
-                    : 'Подбор фильмов'}
+              <h2 id="recommendation-title" ref={recommendationHeading} tabIndex={-1}>
+                {recommendationResult ? 'Рекомендации' : 'Подбор фильмов'}
               </h2>
-              {!recommendationResult && (
-                <p>
-                  {isConfiguratorSummary
-                    ? 'Проверьте ответы и при необходимости вернитесь к нужной карточке.'
-                    : `Карточка ${configuratorStep + 1} из ${configuratorCards.length}`}
-                </p>
-              )}
             </header>
+
+            {!recommendationResult && (
+              <nav className="configurator-steps" aria-label="Шаги подбора фильмов">
+                {configuratorCards.map((card, index) => (
+                  <button
+                    key={card.id}
+                    type="button"
+                    className={visitedConfiguratorSteps.includes(index) ? 'is-visited' : undefined}
+                    aria-current={!isConfiguratorSummary && index === configuratorStep ? 'step' : undefined}
+                    disabled={isRecommending}
+                    onClick={() => goToConfiguratorStep(index, isConfiguratorSummary || isEditingConfiguratorStep)}
+                  >
+                    {card.title}
+                  </button>
+                ))}
+              </nav>
+            )}
 
             {recommendationResult ? (
               <RecommendationResults
                 key={recommendationResult.sessionId}
                 result={recommendationResult}
-                requestedCount={recommendationCount}
+                requestedCount={submittedRecommendation?.limit ?? recommendationCount}
                 knownMovies={knownMovies}
                 onBack={() => setRecommendationResult(null)}
-                onDelivered={(ids) => setRequestedMovieIds((current) => new Set([...current, ...ids]))}
               />
             ) : isConfiguratorSummary ? (
-              <section className="configurator-summary">
-                {configuratorCards.map((card, index) => {
-                  const values = getConfiguratorValues(index)
-                  return (
-                  <article key={card.id}>
-                    <div>
-                      <span>{index + 1}. {card.title}</span>
-                      <strong>{card.question}</strong>
-                      <small>
-                        {values.length > 0 ? values.join(' · ') : 'Пропущено'}
-                      </small>
+              <section className="configurator-page">
+                <div className="configurator-content configurator-summary" ref={configuratorContent}>
+                  <h3 ref={configuratorHeading} tabIndex={-1}>Параметры подбора</h3>
+                  {configuratorCards.map((card, index) => {
+                    const values = getConfiguratorValues(index)
+                    return (
+                    <article key={card.id}>
+                      <div>
+                        <strong>{card.title}</strong>
+                        {values.length > 0
+                          ? <ul>{values.map((value, position) => <li key={position}>{value}</li>)}</ul>
+                          : <small>Не задано</small>}
+                        {index === 2 && hiddenGenreCount > 0 && (
+                          <small>За пределами выбранной категории · {hiddenGenreCount}</small>
+                        )}
+                        {index === 0 && configuratorProfiles.map((profile) => (
+                          <small key={profile.option}>
+                            {profile.summaryLabel} — {profileStatus(profile)}
+                          </small>
+                        ))}
+                        {index === 3 && (
+                          <small>Рекомендовать просмотренное — {allowPreviouslyWatched ? 'разрешено' : 'выключено'}</small>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isRecommending}
+                        onClick={() => goToConfiguratorStep(index, true)}
+                        aria-label={`Изменить: ${card.title}`}
+                      >
+                        Изменить
+                      </button>
+                    </article>
+                    )
+                  })}
+
+                  {recommendationLogs.length > 0 && (
+                    <div className="recommendation-log" aria-live="polite">
+                      <strong>Ход подбора</strong>
+                      <ol>
+                        {recommendationLogs.map((entry) => (
+                          <li key={entry.sequence}>
+                            <time>
+                              {new Date(entry.createdAt).toLocaleTimeString('ru-RU')}
+                            </time>
+                            <span>{entry.message}</span>
+                          </li>
+                        ))}
+                      </ol>
                     </div>
-                    <button
-                      type="button"
+                  )}
+                  {recommendationError && (
+                    <p className="configurator-error">{recommendationError}</p>
+                  )}
+                  {genreConflict && <p className="configurator-error" role="alert">{genreConflict}</p>}
+                  {constraintError && <p className="configurator-error" role="alert">{constraintError}</p>}
+                  {!hasCriteria && !profilesLoading && (
+                    <p className="configurator-search-hint">Добавьте пожелание, ориентир, жанр или ограничение.</p>
+                  )}
+
+                  <label className="recommendation-count">
+                    <span>Количество фильмов</span>
+                    <select
+                      value={recommendationCount}
                       disabled={isRecommending}
-                      onClick={() => editConfiguratorCard(index)}
+                      onChange={(event) =>
+                        setRecommendationCount(Number(event.target.value))
+                      }
                     >
-                      Изменить
-                    </button>
-                  </article>
-                  )
-                })}
-
-                {configuratorNotice && (
-                  <p className="configurator-notice">{configuratorNotice}</p>
-                )}
-                {recommendationLogs.length > 0 && (
-                  <div className="recommendation-log" aria-live="polite">
-                    <strong>Ход подбора</strong>
-                    <ol>
-                      {recommendationLogs.map((entry) => (
-                        <li key={entry.sequence}>
-                          <time>
-                            {new Date(entry.createdAt).toLocaleTimeString('ru-RU')}
-                          </time>
-                          <span>{entry.message}</span>
-                        </li>
+                      {[3, 5, 10].map((count) => (
+                        <option value={count} key={count}>{count}</option>
                       ))}
-                    </ol>
-                  </div>
-                )}
-                {recommendationError && (
-                  <p className="configurator-error">{recommendationError}</p>
-                )}
-
-                <label className="recommendation-count">
-                  <span>Количество фильмов</span>
-                  <select
-                    value={recommendationCount}
-                    disabled={isRecommending}
-                    onChange={(event) =>
-                      setRecommendationCount(Number(event.target.value))
-                    }
-                  >
-                    {[3, 5, 7, 10].map((count) => (
-                      <option value={count} key={count}>{count}</option>
-                    ))}
-                  </select>
-                </label>
+                    </select>
+                  </label>
+                </div>
 
                 <div className="configurator-actions">
                   <button
@@ -1614,14 +1638,20 @@ function App() {
                       configuratorCards.forEach((_card, index) =>
                         clearConfiguratorCard(index),
                       )
-                      setConfiguratorStep(0)
-                      setIsConfiguratorSummary(false)
-                      setConfiguratorNotice('')
+                      goToConfiguratorStep(0)
+                      setVisitedConfiguratorSteps([0])
+                      setConfiguratorSearch('')
+                      setReferenceFilters(initialFilters)
+                      setReferenceSort('rating_desc')
+                      setReferenceVisibleCount(referencePageSize)
+                      setProfileChoices({})
+                      setRecommendationCount(5)
+                      setSubmittedRecommendation(null)
                       setRecommendationError('')
                       setRecommendationLogs([])
                     }}
                   >
-                    Пройти заново
+                    Начать заново
                   </button>
                   {isRecommending ? (
                     <button
@@ -1637,258 +1667,328 @@ function App() {
                       type="button"
                       className="configurator-primary"
                       onClick={submitRecommendationRequest}
+                      disabled={!canSubmitRecommendation}
                     >
-                      Подобрать
+                      Подобрать фильмы
                     </button>
                   )}
                 </div>
               </section>
             ) : (
-              <section className="configurator-card">
-                <div className="configurator-progress" aria-hidden="true">
-                  <span
-                    style={{
-                      width: `${((configuratorStep + 1) / configuratorCards.length) * 100}%`,
-                    }}
-                  />
-                </div>
-
-                <div className="configurator-card-heading">
-                  <span>{configuratorCards[configuratorStep].title}</span>
-                  <h3>{configuratorCards[configuratorStep].question}</h3>
-                </div>
-
-                {configuratorStep === 0 && (
-                  <label className="configurator-wish">
-                    <span>Опишите пожелание своими словами</span>
-                    <textarea
-                      rows={7}
-                      maxLength={4000}
-                      value={configuratorWish}
-                      onChange={(event) => setConfiguratorWish(event.target.value)}
-                      placeholder="Например: хочу напряжённый фильм на вечер, но без тяжёлого финала. Смотреть будем вдвоём, времени около двух часов."
-                    />
-                  </label>
-                )}
-
-                {configuratorStep === 1 && (
-                  <div className="configurator-selector">
-                    <div className="configurator-library-controls">
-                      <input
-                        type="search"
-                        value={configuratorSearch}
-                        onChange={(event) => setConfiguratorSearch(event.target.value)}
-                        placeholder="Название фильма"
-                        aria-label="Поиск фильма-ориентира"
-                      />
-                      <select
-                        value={referenceGenre}
-                        onChange={(event) => setReferenceGenre(event.target.value)}
-                        aria-label="Фильтр фильмов-ориентиров по жанру"
-                      >
-                        <option value="">Все жанры</option>
-                        {knownGenres.map((item) => (
-                          <option value={item} key={item}>{item}</option>
-                        ))}
-                      </select>
-                      <CatalogSortMenu sort={referenceSort} change={setReferenceSort} />
-                    </div>
-                    {!normalizedReferenceSearch && !referenceGenre && (
-                      <p className="configurator-search-hint">
-                        Начните вводить название — результаты появятся здесь.
-                      </p>
-                    )}
-                    {(normalizedReferenceSearch || referenceGenre) && referenceResults.length === 0 && (
-                      <p className="configurator-search-hint">Фильмы не найдены.</p>
-                    )}
-                    <div className="configurator-choice-list configurator-movie-results">
-                      {referenceResults.map((movie) => {
-                          const selected = referenceSelections.find(
-                            (item) => item.id === String(movie.id),
-                          )
-                          return (
-                            <label key={movie.id}>
-                              {movie.poster ? (
-                                <img src={movie.poster} alt="" />
-                              ) : (
-                                <span className="configurator-poster-fallback">Нет постера</span>
-                              )}
-                              <span>
-                                <strong>{movie.title}</strong>
-                                {movie.originalTitle !== movie.title && (
-                                  <small>{movie.originalTitle}</small>
-                                )}
-                                <small>{movie.year} · {movie.genre}</small>
-                              </span>
-                              <select
-                                value={selected?.relation ?? ''}
-                                onChange={(event) =>
-                                  setReferenceSelections((current) =>
-                                    updateSelection(
-                                      current,
-                                      String(movie.id),
-                                      `${movie.title} (${movie.year})`,
-                                      event.target.value as ReferenceRelation | '',
-                                    ),
-                                  )
-                                }
-                              >
-                                <option value="">Не учитывать</option>
-                                <option value="similar">Похожее</option>
-                                <option value="avoid">Не похожее</option>
-                              </select>
-                            </label>
-                          )
-                        })}
-                    </div>
-                    {referenceSelections.length > 0 && (
-                      <div className="configurator-selected-items">
-                        <strong>Выбрано</strong>
-                        {referenceSelections.map((item) => (
-                          <button
-                            type="button"
-                            key={item.id}
-                            onClick={() => setReferenceSelections((current) =>
-                              current.filter((selection) => selection.id !== item.id))}
-                          >
-                            {item.label} ×
-                          </button>
-                        ))}
-                      </div>
-                    )}
+              <section className="configurator-page">
+                <div className="configurator-content configurator-card" ref={configuratorContent}>
+                  <div className="configurator-card-heading">
+                    <h3 ref={configuratorHeading} tabIndex={-1}>{configuratorCards[configuratorStep].question}</h3>
                   </div>
-                )}
 
-                {configuratorStep === 2 && (
-                  <div className="configurator-selector">
-                    <div className="configurator-genre-filter">
-                      <select
-                        value={genreCandidate}
-                        onChange={(event) => setGenreCandidate(event.target.value)}
-                        aria-label="Выберите жанр"
-                      >
-                        <option value="">Выберите жанр</option>
-                        {knownGenres.map((item) => (
-                          <option value={item} key={item}>{item}</option>
-                        ))}
-                      </select>
-                      <select
-                        value={genreCandidateRelation}
-                        onChange={(event) => setGenreCandidateRelation(
-                          event.target.value as PreferenceRelation,
-                        )}
-                        aria-label="Значение жанра для подбора"
-                      >
-                        <option value="prefer">Желательно</option>
-                        <option value="require">Обязательно</option>
-                        <option value="exclude">Исключить</option>
-                      </select>
-                      <button
-                        type="button"
-                        disabled={!genreCandidate}
-                        onClick={() => {
-                          setGenreSelections((current) => updateSelection(
-                            current,
-                            genreCandidate,
-                            genreCandidate,
-                            genreCandidateRelation,
-                          ))
-                          setGenreCandidate('')
-                        }}
-                      >
-                        Добавить
-                      </button>
-                    </div>
-                    <div className="configurator-choice-list">
-                      {genreSelections.map((item) => (
-                        <label key={item.id}>
-                          <strong>{item.label}</strong>
-                          <select
-                            value={item.relation}
-                            onChange={(event) => setGenreSelections((current) =>
-                              updateSelection(
-                                current,
-                                item.id,
-                                item.label,
-                                event.target.value as PreferenceRelation | '',
-                              ))}
-                          >
-                            <option value="prefer">Желательно</option>
-                            <option value="require">Обязательно</option>
-                            <option value="exclude">Исключить</option>
-                            <option value="">Удалить</option>
-                          </select>
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {configuratorStep === 3 && (
-                  <div className="configurator-constraints">
-                    <label>
-                      <span>Год выпуска от</span>
-                      <input
-                        type="number"
-                        min="1888"
-                        max="2200"
-                        value={configuratorConstraints.yearFrom}
-                        onChange={(event) => setConfiguratorConstraints(
-                          (current) => ({ ...current, yearFrom: event.target.value }),
-                        )}
-                      />
-                    </label>
-                    <label>
-                      <span>Год выпуска до</span>
-                      <input
-                        type="number"
-                        min="1888"
-                        max="2200"
-                        value={configuratorConstraints.yearTo}
-                        onChange={(event) => setConfiguratorConstraints(
-                          (current) => ({ ...current, yearTo: event.target.value }),
-                        )}
-                      />
-                    </label>
-                    <label>
-                      <span>Не дольше, минут</span>
-                      <input
-                        type="number"
-                        min="1"
-                        max="1000"
-                        value={configuratorConstraints.maxRuntimeMinutes}
-                        onChange={(event) => setConfiguratorConstraints(
-                          (current) => ({
-                            ...current,
-                            maxRuntimeMinutes: event.target.value,
-                          }),
-                        )}
-                      />
-                    </label>
-                    {[
-                      ['country', 'Страна'],
-                      ['certification', 'Возрастной рейтинг'],
-                      ['language', 'Язык'],
-                    ].map(([field, label]) => (
-                      <label key={field}>
-                        <span>{label}</span>
-                        <input
-                          type="text"
-                          value={configuratorConstraints[
-                            field as 'country' | 'certification' | 'language'
-                          ]}
-                          onChange={(event) => setConfiguratorConstraints(
-                            (current) => ({
-                              ...current,
-                              [field]: event.target.value,
-                            }),
-                          )}
+                  {configuratorStep === 0 && (
+                    <>
+                      <label className="configurator-wish">
+                        <span>Пожелание (необязательно)</span>
+                        <textarea
+                          rows={5}
+                          maxLength={4000}
+                          value={configuratorWish}
+                          onChange={(event) => setConfiguratorWish(event.target.value)}
+                          placeholder="Умный детектив с лёгким юмором, необычным сюжетом и без тяжёлого финала"
                         />
                       </label>
-                    ))}
-                  </div>
-                )}
+                      <div className="configurator-profiles">
+                        {configuratorProfiles.map((profile) => {
+                          const available = Boolean(profileAvailability?.[profile.availability])
+                          const showUnavailable = !profilesLoading && !profileAvailabilityFailed && !available
+                          return (
+                            <div key={profile.option}>
+                              <label>
+                                <input
+                                  type="checkbox"
+                                  role="switch"
+                                  disabled={!available}
+                                  checked={profileOptions[profile.option]}
+                                  aria-describedby={showUnavailable ? profile.option : undefined}
+                                  onChange={(event) => {
+                                    const checked = event.target.checked
+                                    setProfileChoices((choices) => ({ ...choices, [profile.option]: checked }))
+                                  }}
+                                />
+                                <span>{profile.label}</span>
+                              </label>
+                              {showUnavailable && <small id={profile.option}>{profile.unavailable}</small>}
+                            </div>
+                          )
+                        })}
+                        <div role="status">
+                          {profilesLoading && <small>Проверяем доступность профилей…</small>}
+                          {profileAvailabilityFailed && <small>Не удалось проверить доступность профилей.</small>}
+                        </div>
+                      </div>
+                    </>
+                  )}
 
+                  {configuratorStep === 1 && (
+                    <div className="configurator-selector">
+                      <div className="configurator-library-controls">
+                        <input
+                          type="search"
+                          value={configuratorSearch}
+                          onChange={(event) => {
+                            setConfiguratorSearch(event.target.value)
+                            setReferenceVisibleCount(referencePageSize)
+                          }}
+                          placeholder="Название, актёр или режиссёр"
+                          aria-label="Поиск ориентира среди просмотренных"
+                        />
+                        <CatalogCategoryMenu category={referenceFilters.category} change={(category) => {
+                          setReferenceFilters((filters) => ({ ...filters, category }))
+                          setReferenceVisibleCount(referencePageSize)
+                        }} />
+                        <CatalogGenresMenu genres={referenceGenres} value={referenceFilters} change={(value) => {
+                          setReferenceFilters((filters) => ({ ...filters, ...value }))
+                          setReferenceVisibleCount(referencePageSize)
+                        }} />
+                        <CatalogSortMenu sort={referenceSort} includeMarks={false} change={(sort) => {
+                          setReferenceSort(sort)
+                          setReferenceVisibleCount(referencePageSize)
+                        }} />
+                      </div>
+                      {referenceSelections.length > 0 && (
+                        <div className="configurator-reference-list">
+                          <h4>Выбранные ориентиры</h4>
+                          {referenceSelections.map((item) => {
+                            const key = referenceKey(item)
+                            return (
+                              <article className="configurator-reference" key={key}>
+                                <div className="configurator-reference-row">
+                                  <ReferenceMovieInfo movie={item.movie} />
+                                  <select
+                                    aria-label={'Полярность: ' + item.movie.title}
+                                    value={item.relation}
+                                    onChange={(event) => changeReference(key, {
+                                      relation: event.target.value === 'avoid' ? 'avoid' : 'similar',
+                                    })}
+                                  >
+                                    <option value="similar">Положительный</option>
+                                    <option value="avoid">Отрицательный</option>
+                                  </select>
+                                  <button
+                                    type="button"
+                                    className="configurator-secondary"
+                                    aria-label={'Удалить: ' + item.movie.title}
+                                    onClick={() => setReferenceSelections((current) =>
+                                      current.filter((selection) => referenceKey(selection) !== key))}
+                                  >
+                                    Удалить
+                                  </button>
+                                </div>
+                                <input
+                                  type="text"
+                                  aria-label={'Пояснение: ' + item.movie.title}
+                                  placeholder={item.relation === 'similar' ? 'Что понравилось? (необязательно)'
+                                    : 'Чего избегать? (необязательно)'}
+                                  maxLength={500}
+                                  value={item.note}
+                                  onChange={(event) => changeReference(key, { note: event.target.value })}
+                                />
+                              </article>
+                            )
+                          })}
+                        </div>
+                      )}
+                      <div className="configurator-reference-list">
+                        <h4>Просмотренное</h4>
+                        {isLoading && <p role="status">Загружаем библиотеку…</p>}
+                        {!isLoading && referenceResults.length === 0 && (
+                          <p className="configurator-search-hint">Среди просмотренного ничего не найдено.</p>
+                        )}
+                        {referenceResults.slice(0, referenceVisibleCount).map((movie) => {
+                          const { mediaType, tmdbId } = movie
+                          const identity = mediaType && tmdbId && tmdbId > 0 ? { mediaType, tmdbId } : null
+                          const key = identity && referenceKey(identity)
+                          const selected = key && referenceSelections.some((item) => referenceKey(item) === key)
+                          return (
+                            <div className="configurator-reference-row" key={movie.id}>
+                              <ReferenceMovieInfo movie={movie} />
+                              {identity ? (
+                                <button
+                                  type="button"
+                                  className="configurator-secondary"
+                                  disabled={Boolean(selected)}
+                                  aria-label={(selected ? 'Выбран: ' : 'Добавить: ') + movie.title}
+                                  onClick={() => setReferenceSelections((current) => current.some((item) => referenceKey(item) === key)
+                                    ? current
+                                    : [...current, { ...identity, movie, relation: 'similar', note: '' }])}
+                                >
+                                  {selected ? 'Выбран' : 'Добавить'}
+                                </button>
+                              ) : <small>Тип или ID TMDB неизвестен</small>}
+                            </div>
+                          )
+                        })}
+                        {referenceResults.length > referenceVisibleCount && (
+                          <button type="button" className="configurator-secondary"
+                            onClick={() => setReferenceVisibleCount((visible) => visible + referencePageSize)}>
+                            Показать ещё
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {configuratorStep === 2 && (
+                    <div className="configurator-selector">
+                      {genreLoadError && (
+                        <>
+                          <p className="configurator-error" role="alert">{genreLoadError}</p>
+                          <button type="button" className="configurator-secondary" onClick={() => {
+                            setGenreLoadError('')
+                            setGenreLoadAttempt((attempt) => attempt + 1)
+                          }}>Повторить загрузку</button>
+                        </>
+                      )}
+                      {!genreDictionary && !genreLoadError && <p role="status">Загружаем жанры TMDB…</p>}
+                      {genreDictionary && (
+                        <>
+                          <div className="configurator-genre-toolbar">
+                            <CatalogCategoryMenu category={category ?? ''} change={changeRecommendationCategory} />
+                            <div className="configurator-genre-legend" role="group" aria-label="Состояния жанра">
+                              {genreStates.map((state) => <span key={state.id} data-state={state.id}>{state.label}</span>)}
+                            </div>
+                            <button
+                              type="button"
+                              className="configurator-secondary"
+                              disabled={Object.keys(genreSelections).length === 0}
+                              onClick={() => setGenreSelections({})}
+                            >Сбросить жанры</button>
+                          </div>
+                          <p className="configurator-search-hint">Нажмите на жанр, чтобы сменить его состояние.</p>
+                          {hiddenGenreCount > 0 && (
+                            <p role="status">За пределами категории · {hiddenGenreCount}. Выбор сохранён в черновике.</p>
+                          )}
+                          {genreConflict && <p className="configurator-error" role="alert">{genreConflict}</p>}
+                          <div className="configurator-genre-grid">
+                            {visibleRecommendationGenres.map((genre) => {
+                              const state = genreStates.find((item) => item.id === genreSelections[genre.id]) ?? genreStates[0]
+                              const type = genre.types.length === 1 ? genre.types[0] === 'movie' ? 'фильмы' : 'сериалы' : null
+                              return (
+                                <button
+                                  key={genre.id}
+                                  type="button"
+                                  data-state={state.id}
+                                  aria-label={[genre.name, type, state.label].filter(Boolean).join(', ')}
+                                  onClick={() => setGenreSelections((current) => {
+                                    const index = genreStates.findIndex((item) => item.id === (current[genre.id] ?? 'ignore'))
+                                    const next = genreStates[(index + 1) % genreStates.length]
+                                    if (next.id === 'ignore') {
+                                      const selections = { ...current }
+                                      delete selections[genre.id]
+                                      return selections
+                                    }
+                                    return { ...current, [genre.id]: next.id }
+                                  })}
+                                >
+                                  <strong>{genre.name}</strong>
+                                  {type && <small>{type}</small>}
+                                  <span>{state.label}</span>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {configuratorStep === 3 && (
+                    <div className="configurator-constraints">
+                      <CatalogCategoryMenu category={category ?? ''} change={changeRecommendationCategory} />
+                      {([
+                        ['yearFrom', 'Год выпуска от'],
+                        ['yearTo', 'Год выпуска до'],
+                      ] as const).map(([field, label]) => (
+                        <label key={field}>
+                          <span>{label}</span>
+                          <input
+                            type="number" min="1888" max="2200" step="1"
+                            value={configuratorConstraints[field]}
+                            aria-invalid={Boolean(yearError)}
+                            onChange={event => setConfiguratorConstraints(current => ({ ...current, [field]: event.target.value }))}
+                          />
+                        </label>
+                      ))}
+                      {constraintPickers ? (
+                        <>
+                          <ConstraintMenu
+                            label="Страна производства" options={constraintPickers.countries}
+                            value={country} change={value => setConfiguratorConstraints(current => ({ ...current, country: value }))}
+                          />
+                          <ConstraintMenu
+                            label="Оригинальный язык" options={constraintPickers.languages}
+                            value={originalLanguage} change={value => setConfiguratorConstraints(current => ({ ...current, originalLanguage: value }))}
+                          />
+                          <ConstraintMenu
+                            label="Возрастной рейтинг" options={visibleAgeRatings ?? []}
+                            value={ageRating ? ageRating.country + ':' + ageRating.rating : null}
+                            change={value => {
+                              const option = constraintPickers.ageRatings.find(item => item.id === value)
+                              setConfiguratorConstraints(current => ({
+                                ...current, ageRating: option ? { country: option.country, rating: option.rating } : null,
+                              }))
+                            }}
+                          />
+                        </>
+                      ) : (
+                        <div className="configurator-constraint-status">
+                          {constraintLoadError ? (
+                            <>
+                              <p className="configurator-error" role="alert">{constraintLoadError}</p>
+                              <button className="configurator-secondary" type="button" onClick={() => {
+                                setConstraintLoadError('')
+                                setConstraintLoadAttempt(attempt => attempt + 1)
+                              }}>Повторить загрузку</button>
+                            </>
+                          ) : <p role="status">Загружаем страны, языки и возрастные рейтинги TMDB…</p>}
+                        </div>
+                      )}
+                      <div className="configurator-constraint-toggles">
+                        <label className="configurator-constraint-toggle">
+                          <input
+                            type="checkbox" role="switch" checked={minTmdbRating !== null}
+                            onChange={event => {
+                              const enabled = event.target.checked
+                              setConfiguratorConstraints(current => ({ ...current, minTmdbRating: enabled ? 6 : null }))
+                            }}
+                          />
+                          Минимальный рейтинг TMDB
+                        </label>
+                        {minTmdbRating !== null && (
+                          <label>
+                            <span>Рейтинг TMDB от {minTmdbRating.toLocaleString('ru-RU')}</span>
+                            <input
+                              type="range" min="0" max="10" step="0.5" value={minTmdbRating}
+                              aria-label="Значение минимального рейтинга TMDB"
+                              onChange={event => {
+                                const rating = Number(event.target.value)
+                                setConfiguratorConstraints(current => ({ ...current, minTmdbRating: rating }))
+                              }}
+                            />
+                          </label>
+                        )}
+                        <label className="configurator-constraint-toggle">
+                          <input
+                            type="checkbox" role="switch" checked={allowPreviouslyWatched}
+                            onChange={event => {
+                              const checked = event.target.checked
+                              setConfiguratorConstraints(current => ({ ...current, allowPreviouslyWatched: checked }))
+                            }}
+                          />
+                          Разрешить рекомендации просмотренных произведений
+                        </label>
+                      </div>
+                      {constraintError && <p className="configurator-error configurator-constraint-status" role="alert">{constraintError}</p>}
+                    </div>
+                  )}
+
+                </div>
                 <div className="configurator-actions">
                   <button
                     type="button"
@@ -1896,10 +1996,9 @@ function App() {
                     disabled={!isEditingConfiguratorStep && configuratorStep === 0}
                     onClick={() => {
                       if (isEditingConfiguratorStep) {
-                        setIsEditingConfiguratorStep(false)
-                        setIsConfiguratorSummary(true)
+                        showConfiguratorSummary()
                       } else {
-                        setConfiguratorStep((currentStep) => currentStep - 1)
+                        goToConfiguratorStep(configuratorStep - 1)
                       }
                     }}
                   >
@@ -1908,10 +2007,15 @@ function App() {
                   <button
                     type="button"
                     className="configurator-secondary"
-                    onClick={skipConfiguratorCard}
+                    onClick={finishConfiguratorCard}
                   >
                     Пропустить
                   </button>
+                  {!isEditingConfiguratorStep && configuratorStep < configuratorCards.length - 1 && (
+                    <button type="button" className="configurator-secondary" onClick={showConfiguratorSummary}>
+                      К сводке
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="configurator-primary"
@@ -1933,7 +2037,7 @@ function App() {
       {selectedMovie && (
         <MovieDetailCard
           profile="catalog"
-          hidden={filmographyDetailOpen}
+          hidden={personOpen}
           movie={selectedMovie}
           config={{
             availabilityLabel: selectedMovie.id > 0
@@ -1950,7 +2054,7 @@ function App() {
           }}
           closeButtonRef={movieCloseButtonRef}
           downloadPending={selectedMovieTmdbId !== null && requestingMovieId === selectedMovieTmdbId}
-          downloadFailed={selectedMovieTmdbId !== null && failedDownloadMovieId === selectedMovieTmdbId}
+          downloadResult={downloadResult?.tmdbId === selectedMovieTmdbId ? downloadResult?.success : undefined}
           editor={{
             isMovieEditing,
             draftPersonalRating,
@@ -1986,6 +2090,7 @@ function App() {
             onClick={(event) => event.stopPropagation()}
           >
             <button
+              ref={personCloseButtonRef}
               className="movie-modal-close"
               onClick={closePerson}
               aria-label="Закрыть карточку"
@@ -2082,10 +2187,9 @@ function App() {
                       key={personDetails.id}
                       items={personDetails.filmography}
                       onEnterRow={hoverFilmographyItem}
-                      onFocusRow={(row, credit) => {
-                        if (!filmographyReturnRef.current) showFilmographyPreview(row, credit)
-                      }}
                       onLeaveRow={scheduleFilmographyPreviewClose}
+                      onOpenPreview={openFilmographyPreview}
+                      previewKey={filmographyPreview ? `${previewMediaType}:${previewWorkId}` : undefined}
                       onOpenRow={openFilmographyDetail}
                     />
                   )}
@@ -2110,97 +2214,19 @@ function App() {
       )}
 
       {!filmographyDetailOpen && filmographyPreview && (
-        <div
-          className="filmography-movie-preview"
-          style={{
-            top: filmographyPreview.top,
-            bottom: filmographyPreview.bottom,
-            maxHeight: filmographyPreview.maxHeight,
-            left: filmographyPreview.left,
-            width: filmographyPreview.width,
+        <MoviePreview
+          key={`${previewMediaType}:${previewWorkId}`}
+          movie={filmographyPreview.work}
+          anchor={filmographyPreview.anchor}
+          manual={filmographyPreview.manual}
+          documentary={filmographyPreview.documentary}
+          config={{ requestDownload: 'disabled' }}
+          actions={{
+            onClose: closeFilmographyPreview,
+            onPointerEnter: clearPreviewTimer,
+            onPointerLeave: scheduleFilmographyPreviewClose,
           }}
-          onMouseEnter={keepFilmographyPreviewOpen}
-          onMouseLeave={scheduleFilmographyPreviewClose}
-          onFocus={keepFilmographyPreviewOpen}
-          onBlur={scheduleFilmographyPreviewClose}
-        >
-          {filmographyPreview.poster ? (
-            <button
-              type="button"
-              className="image-zoom-button filmography-preview-image-button"
-              onClick={() =>
-                setEnlargedImage({
-                  src: filmographyPreview.poster as string,
-                  alt: filmographyPreview.title,
-                })
-              }
-              aria-label={`Увеличить постер фильма ${filmographyPreview.title}`}
-            >
-              <img
-                className="filmography-preview-poster"
-                src={filmographyPreview.poster}
-                alt={filmographyPreview.title}
-              />
-            </button>
-          ) : (
-            <span className="filmography-preview-poster filmography-preview-poster-fallback">
-              Нет постера
-            </span>
-          )}
-          <span className="filmography-preview-body">
-            <strong>{filmographyPreview.title}</strong>
-            {filmographyPreview.originalTitle !== filmographyPreview.title && (
-              <small>{filmographyPreview.originalTitle}</small>
-            )}
-            <span className="filmography-preview-meta">
-              {filmographyPreview.year || 'Год неизвестен'}
-              {filmographyPreview.genres.length > 0 &&
-                ` · ${filmographyPreview.genres.join(', ')}`}
-            </span>
-            <span className="filmography-preview-ratings">
-              {filmographyPreview.rating !== null && (
-                <em>TMDB {filmographyPreview.rating.toFixed(1)}</em>
-              )}
-            </span>
-            <span className="filmography-preview-overview">
-              {filmographyPreview.overview ||
-                'Описание отсутствует.'}
-            </span>
-            <span className="filmography-preview-footer">
-              <span
-                className={
-                  filmographyPreview.inLibrary
-                    ? 'filmography-preview-source is-local'
-                    : 'filmography-preview-source'
-                }
-              >
-                {filmographyPreview.inLibrary
-                  ? 'В моей библиотеке'
-                  : 'Данные TMDB'}
-              </span>
-              {(filmographyPreview.availability === 'missing' || filmographyPreview.availability === null) &&
-                (filmographyPreview.mediaType === 'tv' || !requestedMovieIds.has(filmographyPreview.tmdbMovieId)) && (
-                <button
-                  type="button"
-                  className="movie-download-button"
-                  disabled
-                >
-                  Запросить загрузку
-                </button>
-              )}
-              {filmographyPreview.mediaType === 'movie' && requestedMovieIds.has(filmographyPreview.tmdbMovieId) && (
-                <span className="movie-download-requested">
-                  Запрос отправлен
-                </span>
-              )}
-              {filmographyPreview.availability === 'downloading' && (
-                <span className="filmography-preview-downloading">
-                  Скачивается
-                </span>
-              )}
-            </span>
-          </span>
-        </div>
+        />
       )}
 
       {connectionDialog === 'telegram' && <TelegramDialog onClose={closeConnectionDialog} />}

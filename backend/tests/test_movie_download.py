@@ -1,4 +1,6 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -6,10 +8,13 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from app.clients.tmdb import TMDBClient
+from app.clients.tmdb import TMDBClient, TMDBConfigurationError
 from app.main import create_app
 from app.repositories.recommendation_sessions import RecommendationSessionNotFoundError
+from app.schemas.movies import MovieDraftImportRequest
+from app.services.movie_card_builder import MovieCardBuilder
 from app.services.telegram_delivery import TelegramDeliveryService
+from tests.test_filmography import snapshot
 from tests.test_movie_librarian import FakeTMDB
 
 
@@ -32,12 +37,16 @@ def recommendation_session(client, movie_ids):
 
 
 @pytest.fixture
-def download_client(tmp_path, monkeypatch):
+def download_tmdb(monkeypatch):
     tmdb = Mock(spec=TMDBClient)
-    tmdb.get_movie_bundle.side_effect = FakeTMDB().get_movie_bundle
-    tmdb.get_movie_credits.return_value = {"cast": [], "crew": []}
+    tmdb.get_movie_details.side_effect = lambda tmdb_id: FakeTMDB().get_movie_bundle(tmdb_id)["localized"]
+    monkeypatch.setattr(TMDBClient, "from_environment", Mock(return_value=tmdb))
+    return tmdb
+
+
+@pytest.fixture
+def download_client(tmp_path, monkeypatch, download_tmdb):
     telegram = Mock()
-    monkeypatch.setattr(TMDBClient, "from_environment", lambda: tmdb)
     monkeypatch.setattr(TelegramDeliveryService, "_call", telegram)
     app = create_app(tmp_path / "movies-test.db", seed_path=SEED)
     with TestClient(app) as client:
@@ -67,7 +76,7 @@ def test_successful_download_request_preserves_existing_movie_state(download_cli
     assert album.args[1] == "sendMediaGroup"
     assert text.args[1] == "sendMessage"
     media = json.loads(album.args[2]["media"])
-    assert "CL-000001_Blade_Runner_2049" in media[0]["caption"]
+    assert "Бегущий по лезвию 2049 - Blade Runner 2049 (2017) [CL-000001]" in media[0]["caption"]
 
 
 def test_recommendation_download_refusal_and_retry_with_poster(download_client):
@@ -87,6 +96,17 @@ def test_recommendation_download_refusal_and_retry_with_poster(download_client):
     telegram.assert_called_once()
     assert telegram.call_args.args[1] == "sendPhoto"
     assert client.get("/api/movies/3").json() == before
+
+
+def test_retry_request_preserves_interrupted_status(download_client):
+    client, telegram = download_client
+    with client.app.state.movie_repository.database.connect() as connection:
+        connection.execute("INSERT INTO movie_files(movie_id,status,observation) "
+                           "VALUES (4,'missing','interrupted')")
+    telegram.return_value = TELEGRAM_SUCCESS
+    response = client.post(f"{REQUESTS}/by-tmdb", json={"tmdbMovieIds": [264660]})
+    assert response.status_code == 201
+    assert client.get("/api/movies/4").json()["availability"] == "interrupted"
 
 
 @pytest.mark.parametrize("size", [1, 5])
@@ -189,9 +209,9 @@ def test_album_has_one_numbered_poster_and_receipt_per_film(download_client, siz
     for index, photo in enumerate(media, 1):
         assert photo["media"].startswith("https://image.tmdb.org/")
         assert f"<b>{index}. " in photo["caption"]
-        assert f"CL-{index:06d}_" in photo["caption"]
+        assert f"[CL-{index:06d}]" in photo["caption"]
         assert f"/movie/{tmdb_ids[index - 1]}" in photo["caption"]
-        assert f"CL-{index:06d}_" in text.args[2]["text"]
+        assert f"[CL-{index:06d}]" in text.args[2]["text"]
         assert f"/movie/{tmdb_ids[index - 1]}" in text.args[2]["text"]
     assert [row["downloadRequest"]["telegramMessageId"] for row in response.json()] == message_ids
 
@@ -218,8 +238,8 @@ def test_group_uses_text_for_missing_posters_and_preserves_response_order(
     photo, text = telegram.call_args_list
     assert photo.args[1] == ("sendPhoto" if posters == 1 else "sendMediaGroup")
     assert text.args[1] == "sendMessage"
-    assert "CL-000001_" in text.args[2]["text"]
-    assert ("CL-000002_" in text.args[2]["text"]) == (posters == 2)
+    assert "[CL-000001]" in text.args[2]["text"]
+    assert ("[CL-000002]" in text.args[2]["text"]) == (posters == 2)
     expected = [102, 101, 102 if posters == 1 else 101]
     assert [row["downloadRequest"]["telegramMessageId"] for row in response.json()] == expected
 
@@ -234,7 +254,7 @@ def test_rejected_album_retries_posters_individually(download_client):
     assert [call.args[1] for call in telegram.call_args_list] == [
         "sendMediaGroup", "sendPhoto", "sendPhoto", "sendMessage",
     ]
-    assert "CL-000002_" in telegram.call_args.args[2]["text"]
+    assert "[CL-000002]" in telegram.call_args.args[2]["text"]
 
 
 def test_telegram_refusal_returns_502_and_preserves_existing_movie_state(download_client):
@@ -251,36 +271,117 @@ def test_telegram_refusal_returns_502_and_preserves_existing_movie_state(downloa
     assert client.get("/api/movies/4").json() == before
     assert client.get(REQUESTS).json() == []
     assert [call.args[1] for call in telegram.call_args_list] == ["sendPhoto", "sendMessage"]
+    TMDBClient.from_environment.assert_not_called()
 
 
-def test_retry_after_telegram_refusal_reuses_new_movie_and_cl_id(download_client):
+def test_existing_movie_request_works_without_tmdb(download_client):
+    client, telegram = download_client
+    TMDBClient.from_environment.side_effect = TMDBConfigurationError("No TMDB token")
+    telegram.return_value = TELEGRAM_SUCCESS
+    database = client.app.state.movie_repository.database
+    before = snapshot(database)
+
+    response = client.post(f"{REQUESTS}/by-tmdb", json={"tmdbMovieIds": [335984]})
+
+    assert response.status_code == 201, response.text
+    assert response.json()[0]["downloadRequest"]["fileName"] == "Бегущий по лезвию 2049 - Blade Runner 2049 (2017) [CL-000001]"
+    TMDBClient.from_environment.assert_not_called()
+    after = snapshot(database)
+    assert after[0] == {**before[0], "movie_download_requests": 1}
+    assert tuple(row for row in after[1] if not row.startswith('INSERT INTO "movie_download_requests"')) == before[1]
+
+
+def test_retry_after_telegram_refusal_reuses_new_movie_and_cl_id(download_client, download_tmdb):
     client, telegram = download_client
     telegram.side_effect = [TELEGRAM_REFUSAL, TELEGRAM_REFUSAL, TELEGRAM_SUCCESS]
     payload = {"tmdbMovieIds": [758866]}
+    repository = client.app.state.movie_repository
+    database = repository.database
+    before = snapshot(database)
 
     assert client.post(f"{REQUESTS}/by-tmdb", json=payload).status_code == 502
     assert client.get(REQUESTS).json() == []
-    [before] = client.get("/api/movies", params={"search": "Сядь за руль"}).json()
-    assert before["availability"] == "missing"
-    assert before["userData"]["inWishlist"] is False
-    assert before["userData"]["watched"] is False
-    assert before["inLibrary"] is False
-    assert before["hasPersonalMarks"] is False
-    assert client.get("/api/movies", params={"personalLibrary": True, "search": before["title"]}).json() == []
+    reserved = repository.find_by_tmdb_id(758866, include_reserved=True)
+    assert reserved["availability"] == "missing"
+    assert reserved["title"] == "Сядь за руль моей машины"
+    assert not reserved["in_library"] and not reserved["has_personal_marks"]
+    assert client.get("/api/movies", params={"search": reserved["title"]}).json() == []
+    assert client.get(f"/api/movies/{reserved['id']}").status_code == 404
+    assert client.patch(f"/api/movies/{reserved['id']}/user-data", json={"watched": True}).status_code == 404
+    after_refusal = snapshot(database)
+    assert after_refusal[0] == {**before[0], "movies": before[0]["movies"] + 1}
+    assert len(set(after_refusal[1]) - set(before[1])) == 1
+    assert not set(before[1]) - set(after_refusal[1])
+    assert download_tmdb.method_calls == [("get_movie_details", (758866,), {})]
 
-    response = client.post(f"{REQUESTS}/by-tmdb", json=payload)
+    TMDBClient.from_environment.side_effect = TMDBConfigurationError("No TMDB token")
+    with TestClient(create_app(database.path)) as restarted:
+        response = restarted.post(f"{REQUESTS}/by-tmdb", json=payload)
 
     assert response.status_code == 201
     [result] = response.json()
-    assert result["movie"] == before
+    movie = result["movie"]
+    assert movie["id"] == reserved["id"]
+    assert movie["availability"] == "missing"
+    assert movie["userData"]["inWishlist"] is False
+    assert movie["userData"]["watched"] is False
+    assert movie["inLibrary"] is False
+    assert movie["credits"] == movie["genres"] == movie["sources"] == []
     [request] = client.get(REQUESTS).json()
-    assert request["localMovieId"] == before["id"]
+    assert request["localMovieId"] == reserved["id"]
     assert request["telegramMessageId"] == 101
     first_photo, fallback, second_photo = telegram.call_args_list
     assert first_photo.args[2] == second_photo.args[2]
     assert request["fileName"] in fallback.args[2]["text"]
     assert request["fileName"] in second_photo.args[2]["caption"]
-    assert "Страны: Japan" in second_photo.args[2]["caption"]
+    assert "Страны:" not in second_photo.args[2]["caption"]
+    assert "Длительность:" not in second_photo.args[2]["caption"]
+    after_retry = snapshot(database)
+    assert after_retry[0] == {**after_refusal[0], "movie_download_requests": 1}
+    assert len(set(after_retry[1]) - set(after_refusal[1])) == 1
+    TMDBClient.from_environment.assert_called_once()
+
+    # The monitor may discover a copy while the ID is still reserved.
+    with closing(database.connect()) as connection, connection:
+        connection.execute("INSERT INTO movie_files (movie_id, status, observation, scan_root, file_path) "
+                           "VALUES (?, 'available', 'copy', '/demo', ?)",
+                           (reserved["id"], f"/demo/Arrival - Arrival (2016) [CL-{reserved['id']:06d}].mkv"))
+    card, sources = MovieCardBuilder().build(FakeTMDB().get_movie_bundle(758866))
+    draft = MovieDraftImportRequest(movie=card, sources=sources)
+    imported = client.post("/api/movies/import", json=draft.model_dump(by_alias=True, mode="json"))
+    assert imported.status_code == 201, imported.text
+    assert imported.json()["id"] == reserved["id"]
+    assert imported.json()["inLibrary"] and imported.json()["credits"]
+    assert imported.json()["availability"] == "available"
+    assert client.get(REQUESTS).json()[0]["fileName"] == request["fileName"]
+
+
+def test_concurrent_reservations_get_same_cl(download_client):
+    client, _ = download_client
+    repository = client.app.state.movie_repository
+
+    def reserve(_):
+        return repository.reserve_download_movie(758866, "Фильм", "Movie", 2021, None)["id"]
+
+    with ThreadPoolExecutor(2) as pool:
+        assert len(set(pool.map(reserve, range(2)))) == 1
+    assert repository.find_by_tmdb_id(758866) is None
+
+
+@pytest.mark.parametrize("overrides", [{"id": 10}, {"release_date": None}])
+def test_unusable_tmdb_identity_does_not_reserve_cl(download_client, download_tmdb, overrides):
+    client, telegram = download_client
+    database = client.app.state.movie_repository.database
+    before = snapshot(database)
+    details = FakeTMDB().get_movie_bundle(758866)["localized"]
+    download_tmdb.get_movie_details.side_effect = None
+    download_tmdb.get_movie_details.return_value = {**details, **overrides}
+
+    response = client.post(f"{REQUESTS}/by-tmdb", json={"tmdbMovieIds": [758866]})
+
+    assert response.status_code == 502
+    telegram.assert_not_called()
+    assert snapshot(database) == before
 
 
 def test_photo_refusal_falls_back_to_escaped_text(download_client):
@@ -349,7 +450,7 @@ def test_group_splits_in_order_and_records_only_confirmed_deliveries(
 
     first, second = [call.args[2]["text"] for call in telegram.call_args_list]
     assert "5 фильмов" in first and "5 фильмов" in second
-    assert all((first + second).count(f"CL-{index:06d}_") == 1 for index in range(1, 6))
+    assert all((first + second).count(f"[CL-{index:06d}]") == 1 for index in range(1, 6))
     assert "<b>3. " in first and "<b>4. " in second
     saved = {item["tmdbMovieId"]: item["telegramMessageId"] for item in client.get(REQUESTS).json()}
     if second_reply["ok"]:

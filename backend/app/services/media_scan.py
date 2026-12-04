@@ -4,7 +4,7 @@ import argparse
 import json
 import re
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -13,7 +13,7 @@ from typing import Literal
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".ts", ".m2ts", ".webm", ".mpg", ".mpeg"}
 OPTICAL_DIRECTORIES = {"video_ts": "dvd", "bdmv": "bluray"}
 DOWNLOAD_SUFFIX = ".!qb"
-CL_ID = re.compile(r"(?<![a-z0-9])CL-\d+(?!\d)", re.IGNORECASE)
+COPY_NAME = re.compile(r"(.+) - (.+) \(([1-9][0-9]{3})\) \[(CL-(?:[0-9]{6}|[1-9][0-9]{6,}))\]")
 
 
 @dataclass(frozen=True)
@@ -29,9 +29,31 @@ class MediaCopy:
 class ScanResult:
     copies: list[MediaCopy] = field(default_factory=list)
     errors: dict[str, str] = field(default_factory=dict)
+    skipped_links: list[str] = field(default_factory=list)
 
 
-def scan_media(root: Path, *, excluded: tuple[Path, ...] = (), recursive: bool = True) -> ScanResult:
+def copy_cl_id(name: str, kind: str) -> str | None:
+    base = name
+    if kind in {"video", "iso"}:
+        if base.casefold().endswith(DOWNLOAD_SUFFIX):
+            base = base[:-len(DOWNLOAD_SUFFIX)]
+        suffix = Path(base).suffix.lower()
+        if (kind == "iso" and suffix != ".iso") or (kind == "video" and suffix not in VIDEO_EXTENSIONS):
+            return None
+        base = Path(base).stem
+    elif kind not in {"dvd", "bluray"}:
+        return None
+    match = COPY_NAME.fullmatch(base)
+    if match and all(part == part.strip(" .") for part in match.groups()[:2]):
+        if match[4] != "CL-000000" and not re.search(r'[<>:"/\\|?*\x00-\x1f]', base):
+            return match[4]
+    return None
+
+
+def scan_media(
+    root: Path, *, excluded: tuple[Path, ...] = (), recursive: bool = True,
+    checkpoint: Callable[[], None] = lambda: None, on_copy: Callable[[MediaCopy], None] | None = None,
+) -> ScanResult:
     root = root.resolve()
     exclusions = {(root / path).resolve() for path in excluded}
     if any(path == root or not path.is_relative_to(root) for path in exclusions):
@@ -40,29 +62,39 @@ def scan_media(root: Path, *, excluded: tuple[Path, ...] = (), recursive: bool =
 
     def entries(directory: Path) -> list[Path]:
         try:
-            return sorted(directory.iterdir(), key=lambda path: (path.name.casefold(), path.name))
+            checkpoint()
+            children = []
+            for path in directory.iterdir():
+                checkpoint()
+                children.append(path)
+            return sorted(children, key=lambda path: (path.name.casefold(), path.name))
         except OSError as error:
             result.errors[str(directory)] = str(error)
             return []
 
     def add(path: Path, kind: str, status: Literal["available", "downloading", "unknown"]) -> None:
-        ids = CL_ID.findall(path.name)
-        if kind in {"video", "iso"} and path.parent.is_relative_to(root):
-            ids.extend(CL_ID.findall(path.parent.name))
-        unique_ids = {value.upper() for value in ids}
-        result.copies.append(MediaCopy(
-            str(path), path.name, kind, status,
-            next(iter(unique_ids)) if len(unique_ids) == 1 else None,
-        ))
+        copy = MediaCopy(str(path), path.name, kind, status, copy_cl_id(path.name, kind))
+        result.copies.append(copy)
+        if on_copy:
+            on_copy(copy)
 
-    def visible(directory: Path) -> Iterator[tuple[Path, int]]:
+    def visible(directory: Path, *, optical: bool = False) -> Iterator[tuple[Path, int]]:
         for path in entries(directory):
+            checkpoint()
             if path in exclusions:
-                continue
+                if optical:
+                    result.errors[str(path)] = "Часть оптического диска исключена из проверки"
+                    continue
+                if path.name.casefold() not in OPTICAL_DIRECTORIES:
+                    continue
             try:
                 mode = path.lstat().st_mode
                 if not stat.S_ISLNK(mode) and not path.is_junction():
                     yield path, mode
+                elif optical:
+                    result.errors[str(path)] = "Часть оптического диска доступна только по ссылке"
+                else:
+                    result.skipped_links.append(str(path))
             except OSError as error:
                 result.errors[str(path)] = str(error)
 
@@ -72,31 +104,35 @@ def scan_media(root: Path, *, excluded: tuple[Path, ...] = (), recursive: bool =
         files = set()
         while stack:
             current = stack.pop()
-            for path, mode in visible(current):
+            for path, mode in visible(current, optical=True):
                 if stat.S_ISDIR(mode):
                     stack.append(path)
                 elif stat.S_ISREG(mode):
                     files.add(path.relative_to(directory).as_posix().casefold())
-        if any(name.endswith(DOWNLOAD_SUFFIX) for name in files):
-            status = "downloading"
-        elif len(result.errors) != errors_before:
+        if len(result.errors) != errors_before:
             status = "unknown"
+        elif any(name.endswith(DOWNLOAD_SUFFIX) for name in files):
+            status = "downloading"
         elif kind == "dvd":
-            status = "available" if "video_ts.ifo" in files and any(name.endswith(".vob") for name in files) else "unknown"
+            status = "available" if "video_ts/video_ts.ifo" in files and any(name.startswith("video_ts/") and name.endswith(".vob") for name in files) else "unknown"
         else:
-            has_stream = any(name.startswith("stream/") and name.endswith(".m2ts") for name in files)
-            status = "available" if "index.bdmv" in files and has_stream else "unknown"
-        add(directory.parent, kind, status)
+            has_stream = any(name.startswith("bdmv/stream/") and name.endswith(".m2ts") for name in files)
+            status = "available" if "bdmv/index.bdmv" in files and has_stream else "unknown"
+        add(directory, kind, status)
 
     stack = [root]
     while stack:
         directory = stack.pop()
-        for path, mode in visible(directory):
+        children = list(visible(directory))
+        markers = [OPTICAL_DIRECTORIES[path.name.casefold()] for path, mode in children
+                   if stat.S_ISDIR(mode) and path.name.casefold() in OPTICAL_DIRECTORIES]
+        if markers:
+            scan_optical(directory, markers[0])
+            continue
+        for path, mode in children:
+            checkpoint()
             if stat.S_ISDIR(mode):
-                kind = OPTICAL_DIRECTORIES.get(path.name.casefold())
-                if kind:
-                    scan_optical(path, kind)
-                elif recursive:
+                if recursive:
                     stack.append(path)
                 continue
             if not stat.S_ISREG(mode):

@@ -26,8 +26,6 @@ type Entry = {
   roles: Set<string>
   credits: Set<string>
 }
-type RowHandler = (row: HTMLButtonElement, work: PersonFilmographyItem) => void
-
 function collectEntries(items: PersonFilmographyItem[]) {
   const entries = new Map<string, Entry>()
   for (const work of items) {
@@ -53,12 +51,13 @@ function compareNullable(a: number | null, b: number | null, direction: number) 
   return (a - b) * direction
 }
 
-export function PersonFilmography({ items, onEnterRow, onFocusRow, onLeaveRow, onOpenRow }: {
+export function PersonFilmography({ items, onEnterRow, onLeaveRow, onOpenRow, onOpenPreview, previewKey }: {
   items: PersonFilmographyItem[]
-  onEnterRow: RowHandler
-  onFocusRow: RowHandler
+  onEnterRow: (anchor: HTMLElement, work: PersonFilmographyItem) => void
   onLeaveRow: () => void
-  onOpenRow: RowHandler
+  onOpenRow: (row: HTMLButtonElement, work: PersonFilmographyItem) => void
+  onOpenPreview: (anchor: HTMLElement, trigger: HTMLButtonElement, work: PersonFilmographyItem) => void
+  previewKey?: string
 }) {
   const [filters, setFilters] = useState(initialFilters)
   const [visibleCount, setVisibleCount] = useState(batchSize)
@@ -135,9 +134,14 @@ export function PersonFilmography({ items, onEnterRow, onFocusRow, onLeaveRow, o
       {results.length === 0 && <p>Ничего не найдено.</p>}
       <div className="person-filmography">
         {results.slice(0, shown).map(({ key, work, credits }) => (
-          <button type="button" key={key} className="filmography-item filmography-item-link"
-            onMouseEnter={event => onEnterRow(event.currentTarget, work)} onMouseLeave={onLeaveRow}
-            onFocus={event => onFocusRow(event.currentTarget, work)} onBlur={onLeaveRow}
+          <div key={key} className="filmography-row"
+            onPointerEnter={event => {
+              if (event.pointerType === 'mouse') onEnterRow(event.currentTarget, work)
+            }}
+            onPointerLeave={event => {
+              if (event.pointerType === 'mouse') onLeaveRow()
+            }}>
+          <button type="button" className="filmography-item filmography-item-link"
             onClick={event => onOpenRow(event.currentTarget, work)}>
             {work.posterUrl ? <img src={work.posterUrl} alt="" loading="lazy" /> : (
               <span className="filmography-poster-fallback">Нет постера</span>
@@ -156,6 +160,16 @@ export function PersonFilmography({ items, onEnterRow, onFocusRow, onLeaveRow, o
             </span>
             <span className="filmography-row-arrow" aria-hidden="true">›</span>
           </button>
+          <button type="button" className="filmography-preview-trigger"
+            aria-label={`Предпросмотр: ${work.title}`} aria-haspopup="dialog"
+            aria-expanded={previewKey === key} title="Предпросмотр"
+            onClick={event => {
+              const trigger = event.currentTarget
+              if (trigger.parentElement) onOpenPreview(trigger.parentElement, trigger, work)
+            }}>
+            <CatalogIcon name="eye" />
+          </button>
+          </div>
         ))}
       </div>
       {results.length > 0 && <div className="filmography-pagination">

@@ -40,7 +40,7 @@ type MovieDetailCardProps = CommonProps & ({
     onRequestDownload: (tmdbId: number) => void
   }
   downloadPending: boolean
-  downloadFailed: boolean
+  downloadResult?: boolean
   editor: PersonalEditor
 } | {
   profile: 'filmography'
@@ -183,13 +183,14 @@ export function MovieDetailCard(props: MovieDetailCardProps) {
                 >
                   {catalog.downloadPending
                     ? 'Отправляем…'
-                    : 'Запросить загрузку'}
+                    : catalog.movie.availability === 'interrupted' ? 'Повторить заявку' : 'Запросить загрузку'}
                 </button>
-                {catalog.downloadFailed && (
+                {catalog.downloadResult === false && (
                   <span className="movie-download-error" role="alert">
                     Не удалось отправить запрос на загрузку. Попробуйте ещё раз.
                   </span>
                 )}
+                {catalog.downloadResult === true && <span role="status">Запрос отправлен в Telegram.</span>}
               </div>
             )}
             {work && (

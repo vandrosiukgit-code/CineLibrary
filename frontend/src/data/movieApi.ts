@@ -27,6 +27,8 @@ export interface LibraryOptions {
   availability?: AvailabilityStatus | ''
 }
 
+export type TmdbGenreDictionary = Record<'movie' | 'tv', { id: number; name: string }[]>
+
 export interface MovieView {
   mediaType: 'movie' | 'tv' | null
   documentary: boolean
@@ -58,10 +60,15 @@ export interface MovieView {
 }
 
 export function toMovieView(movie: MovieRecord): MovieView {
-  const source = movie.sources.map(item => /^https?:\/\/(?:(?:www|api)\.)?themoviedb\.org\/(?:3\/)?(movie|tv)\/(\d+)\b/i.exec(item.sourceUrl))
-    .find(match => match && Number(match[2]) === movie.tmdbId)
+  const sourceTypes = new Set<'movie' | 'tv'>()
+  for (const { sourceUrl } of movie.sources) {
+    const match = /^https?:\/\/(?:(?:www|api)\.)?themoviedb\.org\/(?:3\/)?(movie|tv)\/(\d+)\b/i.exec(sourceUrl)
+    if (match && Number(match[2]) === movie.tmdbId) {
+      sourceTypes.add(match[1].toLowerCase() === 'tv' ? 'tv' : 'movie')
+    }
+  }
   return {
-    mediaType: source ? source[1] === 'tv' ? 'tv' : 'movie' : null,
+    mediaType: sourceTypes.size === 1 ? [...sourceTypes][0] : null,
     documentary: movie.genres.some(g => [g.canonicalName, g.displayName].some(name => /^(documentary|документальный|документальное кино)$/i.test(name))),
     tmdbRating: movie.tmdbRating,
     inLibrary: movie.inLibrary,
@@ -285,6 +292,12 @@ export async function loadGenres(signal?: AbortSignal): Promise<string[]> {
   const response = await fetch(`${API_URL}/genres?personalLibrary=true`, { signal })
   if (!response.ok) throw new Error('Не удалось загрузить жанры')
   return (await response.json()) as string[]
+}
+
+export async function loadTmdbGenres(signal: AbortSignal): Promise<TmdbGenreDictionary> {
+  const response = await fetch(`${API_URL}/tmdb-genres`, { signal })
+  if (!response.ok) throw await readApiError(response, 'Не удалось загрузить справочник жанров TMDB')
+  return (await response.json()) as TmdbGenreDictionary
 }
 
 export async function loadMovies(

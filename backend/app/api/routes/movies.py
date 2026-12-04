@@ -11,6 +11,7 @@ from app.repositories.movies import (
 )
 from app.services.people_sync import PeopleSynchronizer
 from app.schemas.movies import (
+    AvailabilityStatus,
     DownloadRequestCreate,
     DownloadRequestRead,
     MovieDraftImportRequest,
@@ -31,7 +32,6 @@ from app.services.telegram_delivery import (
     TelegramDeliveryError,
 )
 from app.services.movie_download import MovieDownloadService, PartialMovieDownloadError
-from app.services.movie_card_builder import MovieCardBuilderError
 
 
 router = APIRouter(prefix="/api/movies", tags=["movies"])
@@ -58,7 +58,7 @@ def list_movies(
     watched: bool | None = None,
     personal_library: bool = Query(False, alias="personalLibrary"),
     in_wishlist: bool | None = Query(default=None, alias="inWishlist"),
-    availability: Literal["available", "downloading", "missing"] | None = None,
+    availability: AvailabilityStatus | None = None,
     genre: str | None = None,
     personal_rating_min: Annotated[
         int | None, Query(alias="personalRatingMin", ge=1, le=5)
@@ -134,6 +134,17 @@ def list_genres(request: Request, watched: bool | None = None,
     return get_repository(request).list_genres(watched=watched, personal_library=personal_library)
 
 
+@router.get("/tmdb-genres")
+def list_tmdb_genres(request: Request):
+    filmography = request.app.state.filmography
+    try:
+        return {"movie": filmography.get_genres("movie"), "tv": filmography.get_genres("tv")}
+    except TMDBConfigurationError as error:
+        raise HTTPException(status_code=503, detail="Для справочника жанров нужен доступ к TMDB") from error
+    except TMDBAPIError as error:
+        raise HTTPException(status_code=502, detail="Не удалось загрузить справочник жанров TMDB") from error
+
+
 @router.delete("/{movie_id}/library-entry", status_code=204)
 def remove_from_library(movie_id: int, request: Request):
     if not get_repository(request).remove_from_library(movie_id):
@@ -175,11 +186,8 @@ def create_download_requests_by_tmdb(
     if payload.prefer_posters and len(payload.tmdb_movie_ids) > MAX_ALBUM_FILMS:
         raise HTTPException(status_code=422, detail=f"Выберите до {MAX_ALBUM_FILMS} фильмов.")
     try:
-        tmdb = TMDBClient.from_environment()
         return MovieDownloadService(
             movies=request.app.state.movie_repository,
-            people=request.app.state.people_repository,
-            tmdb=tmdb,
             telegram=request.app.state.telegram_delivery,
         ).request_movies(payload.tmdb_movie_ids, prefer_posters=payload.prefer_posters)
     except (TMDBConfigurationError, TelegramConfigurationError) as error:
@@ -187,7 +195,7 @@ def create_download_requests_by_tmdb(
     except PartialMovieDownloadError as error:
         detail = {"message": str(error), "deliveredTmdbIds": error.delivered_tmdb_ids} if payload.prefer_posters else str(error)
         raise HTTPException(status_code=502, detail=detail) from error
-    except (TMDBAPIError, TelegramDeliveryError, MovieCardBuilderError) as error:
+    except (TMDBAPIError, TelegramDeliveryError) as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
 
 

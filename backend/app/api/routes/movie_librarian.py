@@ -3,7 +3,7 @@ import os
 from pathlib import Path as LocalPath
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Path, Request
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 from pydantic import BaseModel, Field
 
 from app.agents.movie_librarian import MovieLibrarian
@@ -102,48 +102,70 @@ def save_media_sync_settings(payload: MediaSyncSettings, request: Request):
 
 @router.post("/media-sync")
 def run_media_sync(request: Request):
-    return _run_media_sync(request)
+    settings = _reserve_media_sync(request)
+    try:
+        return sync_media(request.app.state.movie_repository, LocalPath(settings["root"]),
+                          tuple(map(LocalPath, settings["excluded"])))
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    finally:
+        sync_lock.release()
 
 
 @router.post("/media-sync/jobs", status_code=202)
 def start_media_sync_job(request: Request):
-    return request.app.state.media_sync_jobs.start(lambda progress, _: _run_media_sync(request, progress))
+    settings = _reserve_media_sync(request)
+
+    def run(progress, cancelled):
+        try:
+            result = sync_media(request.app.state.movie_repository, LocalPath(settings["root"]),
+                                tuple(map(LocalPath, settings["excluded"])), progress=progress, cancelled=cancelled)
+            if result["errors"]:
+                path, reason = next(iter(result["errors"].items()))
+                raise RuntimeError(f"Проверка неполная. {path} — {reason}")
+            return result
+        finally:
+            sync_lock.release()
+
+    try:
+        return request.app.state.media_sync_jobs.start(run)
+    except Exception:
+        sync_lock.release()
+        raise
+
+
+@router.get("/media-sync/jobs/active")
+def active_media_sync_job(request: Request):
+    return request.app.state.media_sync_jobs.active()
 
 
 @router.get("/media-sync/jobs/{job_id}")
-def get_media_sync_job(job_id: str, request: Request):
+def get_media_sync_job(job_id: str, request: Request, after: int | None = Query(None, ge=0)):
     try:
-        return request.app.state.media_sync_jobs.get(job_id)
+        return request.app.state.media_sync_jobs.get(job_id, after=after)
     except RecommendationJobNotFoundError as error:
         raise HTTPException(status_code=404, detail="Проверка медиатеки недоступна.") from error
 
 
-def _run_media_sync(request: Request, progress=None):
+@router.post("/media-sync/jobs/{job_id}/cancel")
+def cancel_media_sync_job(job_id: str, request: Request):
+    try:
+        return request.app.state.media_sync_jobs.cancel(job_id)
+    except RecommendationJobNotFoundError as error:
+        raise HTTPException(status_code=404, detail="Проверка медиатеки недоступна.") from error
+
+
+def _reserve_media_sync(request: Request):
     if not sync_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Синхронизация уже запущена.")
     try:
         settings = get_media_sync_settings(request)
         if not settings["root"]:
             raise HTTPException(status_code=409, detail="Сначала укажите папку медиатеки в боковом меню.")
-        request.app.state.media_sync_scheduler.start()
-        movies = request.app.state.movie_repository
-
-        def create_importer() -> LibraryImportService:
-            tmdb = TMDBClient.from_environment()
-            return LibraryImportService(
-                librarian=MovieLibrarian(brain=ReplicateGeminiClient.from_environment(), tmdb=tmdb,
-                                         repository=movies, mode="library"),
-                movies=movies,
-                people_sync=PeopleSynchronizer(tmdb, request.app.state.people_repository),
-            )
-
-        return sync_media(movies, LocalPath(settings["root"]), tuple(map(LocalPath, settings["excluded"])), create_importer, progress=progress)
-    except (ReplicateConfigurationError, TMDBConfigurationError) as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
-    except (OSError, ValueError) as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    finally:
+        return settings
+    except Exception:
         sync_lock.release()
+        raise
 
 
 def build_movie_dna_service(request: Request) -> MovieDNAService:

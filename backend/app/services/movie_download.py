@@ -2,10 +2,6 @@ from __future__ import annotations
 
 from app.clients.tmdb import TMDBAPIError, TMDBClient
 from app.repositories.movies import MovieRepository
-from app.repositories.people import PeopleRepository
-from app.schemas.movies import MovieDraftImportRequest
-from app.services.movie_card_builder import MovieCardBuilder
-from app.services.people_sync import PeopleSynchronizer
 from app.services.telegram_delivery import (
     TelegramConfigurationError,
     TelegramDeliveryError,
@@ -25,24 +21,16 @@ class MovieDownloadService:
         self,
         *,
         movies: MovieRepository,
-        people: PeopleRepository,
-        tmdb: TMDBClient,
         telegram: TelegramDeliveryService,
     ) -> None:
         self.movies = movies
-        self.tmdb = tmdb
         self.telegram = telegram
-        self.people_sync = PeopleSynchronizer(tmdb, people)
-        self.builder = MovieCardBuilder()
 
     def request_movies(self, tmdb_ids: list[int], *, prefer_posters: bool = False) -> list[dict]:
         if not self.telegram.get_settings()["configured"]:
             raise TelegramConfigurationError("Telegram-бот не настроен")
         unique_ids = list(dict.fromkeys(tmdb_ids))
-        prepared = [
-            self._prepare_movie(tmdb_id, include_countries=len(unique_ids) == 1)
-            for tmdb_id in unique_ids
-        ]
+        prepared = [self._prepare_movie(tmdb_id) for tmdb_id in unique_ids]
         messages = [(item["movie"], item["file_name"]) for item in prepared]
         results = {}
         try:
@@ -67,39 +55,29 @@ class MovieDownloadService:
             raise
         return [results[index] for index in range(len(prepared))]
 
-    def _prepare_movie(self, tmdb_id: int, *, include_countries: bool) -> dict:
-        movie = self.movies.find_by_tmdb_id(tmdb_id)
-        countries = []
+    def _prepare_movie(self, tmdb_id: int) -> dict:
+        movie = self.movies.find_by_tmdb_id(tmdb_id, include_reserved=True)
         if movie is None:
-            card, sources = self.builder.build(self.tmdb.get_movie_bundle(tmdb_id))
-            countries = card.countries
-            movie = self.movies.import_draft(
-                MovieDraftImportRequest(
-                    movie=card,
-                    sources=sources,
-                    watched=False,
-                ),
-                personal_library=False,
+            details = TMDBClient.from_environment().get_movie_details(tmdb_id)
+            title = details.get("title")
+            original_title = details.get("original_title")
+            title = title.strip() if isinstance(title, str) else ""
+            original_title = original_title.strip() if isinstance(original_title, str) else ""
+            release_date = details.get("release_date")
+            year = release_date[:4] if isinstance(release_date, str) else ""
+            if (
+                details.get("id") != tmdb_id or not (title or original_title)
+                or not year.isdecimal() or not 1888 <= int(year) <= 2200
+            ):
+                raise TMDBAPIError("TMDB returned incomplete or mismatched movie identity")
+            poster = details.get("poster_path")
+            movie = self.movies.reserve_download_movie(
+                tmdb_id, title or original_title, original_title or title, int(year),
+                f"https://image.tmdb.org/t/p/w500{poster}" if isinstance(poster, str) and poster.startswith("/") else None,
             )
-        elif include_countries:
-            try:
-                bundle = self.tmdb.get_movie_bundle(tmdb_id)
-            except TMDBAPIError:
-                pass
-            else:
-                if bundle["localized"].get("id") == tmdb_id:
-                    countries = [
-                        country["name"]
-                        for country in bundle["english"].get("production_countries", [])
-                        if country.get("name")
-                    ]
-        self.people_sync.sync_movie(movie["id"], tmdb_id)
-        refreshed = self.movies.get_movie(movie["id"])
-        if countries:
-            refreshed["countries"] = countries
-        international_title = refreshed["original_title"] or refreshed["title"]
+        international_title = movie["original_title"] or movie["title"]
         return {
-            "movie": refreshed,
+            "movie": movie,
             "international_title": international_title,
-            "file_name": build_movie_file_name(refreshed["id"], international_title),
+            "file_name": build_movie_file_name(movie["id"], movie["title"], international_title, movie["release_year"]),
         }

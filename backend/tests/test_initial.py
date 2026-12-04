@@ -73,7 +73,8 @@ def test_filters_can_be_combined(client):
 
 def test_availability_filter_uses_same_status_as_catalog_card(client):
     with client.app.state.movie_repository.database.connect() as connection:
-        connection.execute("INSERT INTO movie_files (movie_id, status) VALUES (3, 'available')")
+        connection.execute("INSERT INTO movie_files (movie_id, status, observation, scan_root, file_path) "
+                           "VALUES (3, 'available', 'copy', '/demo', '/demo/Dune - Dune (2021) [CL-000003].mkv')")
         connection.execute("DELETE FROM movie_files WHERE movie_id = 4")
 
     for status in ("available", "downloading", "missing"):

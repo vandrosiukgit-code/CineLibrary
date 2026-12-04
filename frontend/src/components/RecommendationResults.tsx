@@ -9,7 +9,6 @@ interface Props {
   requestedCount: number
   knownMovies: MovieView[]
   onBack: () => void
-  onDelivered: (tmdbIds: number[]) => void
 }
 
 function FitBreakdown({ recommendation }: { recommendation: TemporaryRecommendation }) {
@@ -48,6 +47,7 @@ function FitBreakdown({ recommendation }: { recommendation: TemporaryRecommendat
                 Пожелания {breakdown.wishScore} × 60% · Ориентиры {breakdown.referenceScore} × 40%
               </span>
             )}
+            {!!breakdown.preferredGenreBonus && <span>Желательные жанры +{breakdown.preferredGenreBonus}</span>}
             {breakdown.summary && <p>{breakdown.summary}</p>}
           </div>
         </>
@@ -61,7 +61,7 @@ function FitBreakdown({ recommendation }: { recommendation: TemporaryRecommendat
   )
 }
 
-export function RecommendationResults({ result, requestedCount, knownMovies, onBack, onDelivered }: Props) {
+export function RecommendationResults({ result, requestedCount, knownMovies, onBack }: Props) {
   const [selected, setSelected] = useState<number[]>([])
   const [isSending, setIsSending] = useState(false)
   const [notice, setNotice] = useState('')
@@ -75,6 +75,7 @@ export function RecommendationResults({ result, requestedCount, knownMovies, onB
 
   const canRequest = (item: TemporaryRecommendation) =>
     (item.status === 'draft_ready' || item.status === 'already_exists')
+    && item.mediaType !== 'tv'
     && requestId(item) != null
     && item.canRequestDownload !== false
     && !knownMovies.some((movie) => movie.id === item.existingMovieId && movie.availability === 'available')
@@ -86,14 +87,12 @@ export function RecommendationResults({ result, requestedCount, knownMovies, onB
     setNotice('')
     setError('')
     try {
-      const delivered = await requestMoviesByTmdb(ids, { preferPosters: true })
-      onDelivered(delivered.map(({ downloadRequest }) => downloadRequest.tmdbMovieId))
+      await requestMoviesByTmdb(ids, { preferPosters: true })
       setSelected((current) => current.filter((id) => !ids.includes(id)))
       setNotice(ids.length === 1 ? 'Заявка отправлена в Telegram.' : `Заявка на ${ids.length} фильмов отправлена в Telegram.`)
     } catch (cause) {
       if (cause instanceof DownloadDeliveryError && cause.deliveredTmdbIds.length) {
         const delivered = cause.deliveredTmdbIds
-        onDelivered(delivered)
         setSelected((current) => current.filter((id) => !delivered.includes(id)))
       }
       setError(cause instanceof Error ? cause.message : 'Не удалось отправить заявку.')
@@ -105,11 +104,11 @@ export function RecommendationResults({ result, requestedCount, knownMovies, onB
 
   const renderCard = (recommendation: TemporaryRecommendation) => {
     const localMovie = knownMovies.find((movie) => movie.id === recommendation.existingMovieId)
-    const { suggestion, movie, id } = recommendation
-    const poster = movie?.posterUrl ?? localMovie?.poster
-    const year = movie?.releaseYear ?? localMovie?.year ?? suggestion.releaseYear
-    const overview = movie?.overview ?? localMovie?.overview
-    const genres = movie?.genres.map((genre) => genre.displayName) ?? localMovie?.genres ?? []
+    const { suggestion, movie, work, id } = recommendation
+    const poster = work?.posterUrl ?? movie?.posterUrl ?? localMovie?.poster
+    const year = work ? work.releaseYear : movie?.releaseYear ?? localMovie?.year ?? suggestion.releaseYear
+    const overview = work?.overview ?? movie?.overview ?? localMovie?.overview
+    const genres = work?.genres ?? movie?.genres.map((genre) => genre.displayName) ?? localMovie?.genres ?? []
     const tmdbId = requestId(recommendation)
     const checked = tmdbId != null && selected.includes(tmdbId)
     return (
@@ -119,7 +118,8 @@ export function RecommendationResults({ result, requestedCount, knownMovies, onB
           <div className="temporary-recommendation-heading">
             <div>
               <h3>{suggestion.title}</h3>
-              <p>{year || 'Год неизвестен'}{genres.length > 0 && ` · ${genres.join(', ')}`}</p>
+              <p>{[recommendation.mediaType === 'tv' ? 'Сериал' : null, year || 'Год неизвестен', ...genres]
+                .filter(Boolean).join(' · ')}</p>
             </div>
             {tmdbId != null && canRequest(recommendation) && (
               <label className="recommendation-select-movie">
@@ -154,7 +154,14 @@ export function RecommendationResults({ result, requestedCount, knownMovies, onB
 
   return (
     <div className="recommendation-result-layout">
-      {result.movies.length < requestedCount && <p>Подтверждено фильмов: {result.movies.length} из {requestedCount}.</p>}
+      {result.movies.length < requestedCount && (
+        <div role="status">
+          <p>Подтверждено произведений: {result.movies.length} из {requestedCount}.</p>
+          {!!result.shortfallReasons?.length && (
+            <ul>{result.shortfallReasons.map(reason => <li key={reason}>{reason}</li>)}</ul>
+          )}
+        </div>
+      )}
       {ranked.length > 0 && (
         <section className="temporary-recommendations" aria-label="Основной рейтинг">
           {chefPicks.length > 0 && <h3>Основной рейтинг</h3>}

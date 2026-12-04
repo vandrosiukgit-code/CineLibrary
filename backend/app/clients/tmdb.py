@@ -17,12 +17,12 @@ class TMDBAPIError(RuntimeError):
     pass
 
 
-Transport = Callable[[str, dict[str, str], float], dict[str, Any]]
+Transport = Callable[[str, dict[str, str], float], Any]
 
 
 def _default_transport(
     url: str, headers: dict[str, str], timeout: float
-) -> dict[str, Any]:
+) -> Any:
     request = Request(url, headers=headers, method="GET")
     try:
         with urlopen(request, timeout=timeout) as response:
@@ -60,21 +60,34 @@ class TMDBClient:
     def check_access(self) -> bool:
         return self._get("/authentication", {}).get("success") is True
 
-    def search_movie(self, query: str, year: int | None = None) -> list[dict[str, Any]]:
+    def search_movie(
+        self, query: str, year: int | None = None, *, language: str = "ru-RU",
+    ) -> list[dict[str, Any]]:
+        return self._search_work("movie", query, year, language)
+
+    def search_tv(
+        self, query: str, year: int | None = None, *, language: str = "ru-RU",
+    ) -> list[dict[str, Any]]:
+        return self._search_work("tv", query, year, language)
+
+    def _search_work(
+        self, media_type: str, query: str, year: int | None, language: str,
+    ) -> list[dict[str, Any]]:
         parameters: dict[str, Any] = {
             "query": query,
-            "language": "ru-RU",
+            "language": language,
             "include_adult": "false",
         }
         if year is not None:
-            parameters["year"] = year
-        response = self._get("/search/movie", parameters)
-        return [self._candidate(item) for item in response.get("results", [])[:10]]
+            parameters["year" if media_type == "movie" else "first_air_date_year"] = year
+        response = self._get(f"/search/{media_type}", parameters)
+        return [self._candidate(item, media_type) for item in response.get("results", [])[:10]]
 
     def get_movie_candidate(self, tmdb_id: int, *, language: str = "ru-RU") -> dict[str, Any]:
-        return self._candidate(
-            self._get(f"/movie/{tmdb_id}", {"language": language})
-        )
+        return self._candidate(self.get_movie_details(tmdb_id, language=language))
+
+    def get_movie_details(self, tmdb_id: int, *, language: str = "ru-RU") -> dict[str, Any]:
+        return self._get(f"/movie/{tmdb_id}", {"language": language})
 
     def get_movie_bundle(self, tmdb_id: int) -> dict[str, Any]:
         localized = self._get(
@@ -104,8 +117,22 @@ class TMDBClient:
     def get_genres(self, media_type: str) -> dict[str, Any]:
         return self._get(f"/genre/{media_type}/list", {"language": "ru-RU"})
 
+    def get_countries(self) -> list[dict[str, Any]]:
+        return self._get("/configuration/countries", {"language": "ru-RU"})
+
+    def get_languages(self) -> list[dict[str, Any]]:
+        return self._get("/configuration/languages", {})
+
+    def get_certifications(self, media_type: str) -> dict[str, Any]:
+        return self._get(f"/certification/{media_type}/list", {})
+
     def get_filmography_work(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
+        if media_type == "movie":
+            return self.get_movie_details(tmdb_id)
         return self._get(f"/{media_type}/{tmdb_id}", {"language": "ru-RU"})
+
+    def get_tv_recommendation_details(self, tmdb_id: int) -> dict[str, Any]:
+        return self._get(f"/tv/{tmdb_id}", {"language": "ru-RU", "append_to_response": "content_ratings"})
 
     def get_person_bundle(self, person_id: int) -> dict[str, Any]:
         return self._get(
@@ -116,7 +143,7 @@ class TMDBClient:
             },
         )
 
-    def _get(self, path: str, parameters: dict[str, Any]) -> dict[str, Any]:
+    def _get(self, path: str, parameters: dict[str, Any]) -> Any:
         url = f"{self.base_url}{path}?{urlencode(parameters)}"
         return self.transport(
             url,
@@ -128,13 +155,15 @@ class TMDBClient:
         )
 
     @staticmethod
-    def _candidate(item: dict[str, Any]) -> dict[str, Any]:
-        release_date = item.get("release_date") or ""
+    def _candidate(item: dict[str, Any], media_type: str = "movie") -> dict[str, Any]:
+        is_movie = media_type == "movie"
+        release_date = item.get("release_date" if is_movie else "first_air_date")
+        year = release_date[:4] if isinstance(release_date, str) else ""
         return {
             "tmdbId": item.get("id"),
-            "title": item.get("title"),
-            "originalTitle": item.get("original_title"),
+            "title": item.get("title" if is_movie else "name"),
+            "originalTitle": item.get("original_title" if is_movie else "original_name"),
             "originalLanguage": item.get("original_language"),
-            "releaseYear": int(release_date[:4]) if len(release_date) >= 4 else None,
+            "releaseYear": int(year) if len(year) == 4 and year.isdecimal() else None,
             "overview": item.get("overview") or None,
         }

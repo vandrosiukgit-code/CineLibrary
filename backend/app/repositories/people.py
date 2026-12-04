@@ -17,14 +17,18 @@ class PeopleRepository:
     def list_movie_targets(self) -> list[dict[str, int]]:
         with self.database.connect() as connection:
             rows = connection.execute(
-                "SELECT id, tmdb_id FROM movies WHERE tmdb_id IS NOT NULL ORDER BY id"
+                """SELECT m.id, m.tmdb_id FROM movies m
+                   JOIN movie_user_data ud ON ud.movie_id = m.id
+                   WHERE m.tmdb_id IS NOT NULL ORDER BY m.id"""
             ).fetchall()
             return [dict(row) for row in rows]
 
     def get_movie_target(self, movie_id: int) -> dict[str, int] | None:
         with self.database.connect() as connection:
             row = connection.execute(
-                "SELECT id, tmdb_id FROM movies WHERE id = ? AND tmdb_id IS NOT NULL",
+                """SELECT m.id, m.tmdb_id FROM movies m
+                   JOIN movie_user_data ud ON ud.movie_id = m.id
+                   WHERE m.id = ? AND m.tmdb_id IS NOT NULL""",
                 (movie_id,),
             ).fetchone()
             return dict(row) if row else None

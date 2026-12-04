@@ -36,26 +36,55 @@ export async function saveMediaSyncSettings(settings: MediaSyncSettings): Promis
   return response.json()
 }
 
-interface MediaSyncJob {
+export type MediaSyncStatus = 'available' | 'downloading' | 'interrupted'
+
+export interface MediaSyncSummary {
+  counts: Record<MediaSyncStatus, number>
+  uncatalogued: Array<{ name: string; path: string; reason: 'unknown_id' | 'invalid_name' }>
+  limited: boolean
+}
+
+export interface MediaSyncJob {
   job_id: string
-  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
-  logs: Array<{ sequence: number; message: string }>
-  result: { matched: number; pending: string[]; errors: Record<string, string> } | null
+  status: 'pending' | 'running' | 'stopping' | 'completed' | 'failed' | 'cancelled'
+  progress: { phase: 'scanning' | 'matching' | 'saving' | 'done'; processed: number; limited?: boolean }
+  discovered: number
+  items: Array<{ name: string; standard: boolean }>
+  result: { matched: number; pending: string[]; errors: Record<string, string>; summary: MediaSyncSummary } | null
   error: string | null
 }
 
-export async function runMediaSync(onLogs: (logs: string[]) => void) {
-  const response = await fetch(`${MEDIA_SYNC_URL}/jobs`, { method: 'POST' })
-  if (!response.ok) throw await readError(response, 'Не удалось синхронизировать медиатеку')
-  let job: MediaSyncJob = await response.json()
+export async function cancelMediaSync(jobId: string) {
+  const response = await fetch(`${MEDIA_SYNC_URL}/jobs/${jobId}/cancel`, { method: 'POST' })
+  if (!response.ok) throw await readError(response, 'Не удалось остановить проверку')
+}
+
+export async function activeMediaSync(): Promise<MediaSyncJob | null> {
+  const response = await fetch(`${MEDIA_SYNC_URL}/jobs/active`, { cache: 'no-store' })
+  if (!response.ok) throw await readError(response, 'Не удалось проверить состояние синхронизации')
+  return response.json()
+}
+
+export async function runMediaSync(onUpdate: (job: MediaSyncJob) => void, existing?: MediaSyncJob) {
+  let job: MediaSyncJob
+  if (existing) {
+    job = existing
+  } else {
+    const response = await fetch(`${MEDIA_SYNC_URL}/jobs`, { method: 'POST' })
+    if (!response.ok) throw await readError(response, 'Не удалось запустить синхронизацию')
+    job = await response.json()
+  }
+  let after = 0
   while (true) {
-    onLogs(job.logs.map((log) => log.message))
-    if (job.status === 'completed' && job.result) return job.result
-    if (job.status !== 'pending' && job.status !== 'running') {
-      throw new Error(job.error || 'Синхронизация не завершилась')
+    onUpdate(job)
+    after += job.items.length
+    if (job.status === 'cancelled') return null
+    if (job.status === 'failed') throw new Error(job.error || 'Проверка не завершилась')
+    if (after >= job.discovered) {
+      if (job.status === 'completed' && job.result) return job.result
+      await new Promise((resolve) => window.setTimeout(resolve, 350))
     }
-    await new Promise((resolve) => window.setTimeout(resolve, 600))
-    const update = await fetch(`${MEDIA_SYNC_URL}/jobs/${job.job_id}`, { cache: 'no-store' })
+    const update = await fetch(`${MEDIA_SYNC_URL}/jobs/${job.job_id}?after=${after}`, { cache: 'no-store' })
     if (!update.ok) throw await readError(update, 'Не удалось получить ход синхронизации')
     job = await update.json()
   }

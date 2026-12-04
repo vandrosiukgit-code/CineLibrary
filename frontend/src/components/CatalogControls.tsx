@@ -55,19 +55,76 @@ export function CatalogMenu({ label, value, description, active, children }: {
     </div></div>
 }
 
-export function CatalogSortMenu({ sort, change }: {sort: CatalogSort; change: (s: CatalogSort) => void}) {
-  const options = sortGroups.flatMap(([, a, b]) => [a, b])
+export function CatalogSortMenu({ sort, change, includeMarks = true }: {
+  sort: CatalogSort; change: (s: CatalogSort) => void; includeMarks?: boolean
+}) {
+  const groups = sortGroups.filter(([, a]) => includeMarks || !a[0].startsWith('marks'))
+  const options = groups.flatMap(([, a, b]) => [a, b])
   return <CatalogMenu label="Сортировка" value={options.find(([id]) => id === sort)?.[1]}>{close =>
-    sortGroups.map(([heading, a, b]) => <section key={heading}><strong>{heading}</strong>
+    groups.map(([heading, a, b]) => <section key={heading}><strong>{heading}</strong>
       {[a, b].map(([id, name]) => <button key={id} aria-pressed={id === sort} onClick={() => { change(id); close() }}>{name}</button>)}
     </section>)}</CatalogMenu>
+}
+
+export function CatalogCategoryMenu({ category, change }: {
+  category: Filters['category']; change: (category: Filters['category']) => void
+}) {
+  const options = [
+    ['', 'Все категории'],
+    ['movie', 'Художественные фильмы'],
+    ['tv', 'Сериалы'],
+    ['doc', 'Документальное кино'],
+  ]
+  return (
+    <CatalogMenu label="Категория" active={!!category} value={options.find(([id]) => id && id === category)?.[1]}>
+      {close => options.map(([id, name]) => (
+        <button key={id} aria-pressed={category === id} onClick={() => { change(id); close() }}>{name}</button>
+      ))}
+    </CatalogMenu>
+  )
+}
+
+export function CatalogGenresMenu({ genres, value, change }: {
+  genres: string[]
+  value: Pick<Filters, 'genres' | 'allGenres'>
+  change: (value: Pick<Filters, 'genres' | 'allGenres'>) => void
+}) {
+  const selected = value.genres
+  const mode = value.allGenres ? 'Все выбранные (И)' : 'Любой выбранный (ИЛИ)'
+  return (
+    <CatalogMenu
+      label="Жанры"
+      active={!!selected.length}
+      value={selected.length > 1 ? 'Жанры: ' + selected.length : selected[0]}
+      description={selected.length > 1 ? [selected.join(', '), mode].join(' · ') : selected[0]}
+    >
+      {() => <>
+        <button onClick={() => change({ genres: [], allGenres: false })}>Все жанры</button>
+        <label>
+          <input type="checkbox" checked={value.allGenres}
+            onChange={event => change({ ...value, allGenres: event.target.checked })} />
+          Все выбранные (И)
+        </label>
+        <small>{value.allGenres ? 'Совпадают все жанры' : 'Совпадает любой жанр (ИЛИ)'}</small>
+        {genres.map(genre => (
+          <label key={genre}>
+            <input type="checkbox" checked={selected.includes(genre)} onChange={event => change({
+              ...value,
+              genres: event.target.checked ? [...selected, genre] : selected.filter(item => item !== genre),
+            })} />
+            {genre.charAt(0).toLocaleUpperCase('ru') + genre.slice(1)}
+          </label>
+        ))}
+      </>}
+    </CatalogMenu>
+  )
 }
 
 export function CatalogControls({ f, change, genres, search, setSearch, sort, setSort }: {
   f: Filters; change: (f: Filters) => void; genres: string[]; search: string; setSearch: (s: string) => void
   sort: CatalogSort; setSort: (s: CatalogSort) => void
 }) {
-  function single(key: 'category'|'availability'|'watch'|'marks', label: string, options: [string, string, (keyof typeof icons)?, string?][]) {
+  function single(key: 'availability'|'watch'|'marks', label: string, options: [string, string, (keyof typeof icons)?, string?][]) {
     return <CatalogMenu label={label} active={!!f[key]} value={options.find(([id]) => id && id === f[key])?.[1]}>{close =>
       options.map(([id, name, icon, tone]) => <button key={id} aria-pressed={f[key] === id} onClick={() => { change({...f,[key]:id}); close() }}>
         {icon && <span className={tone}><CatalogIcon name={icon}/></span>}{name}
@@ -79,18 +136,13 @@ export function CatalogControls({ f, change, genres, search, setSearch, sort, se
       <input aria-label="Поиск фильмов" type="search" placeholder="Название, актёр или режиссёр" value={search} onChange={e => setSearch(e.target.value)}/></label>
     <CatalogSortMenu sort={sort} change={s => {setSort(s); try {localStorage.setItem(sortKey,s)} catch { /* Session selection still applies. */ }}}/>
   </div><div className="catalog-filter-row">
-    {single('category','Категория',[['','Все категории'],['movie','Художественные фильмы'],['tv','Сериалы'],['doc','Документальное кино']])}
-    <CatalogMenu label="Жанры" active={!!f.genres.length}
-      value={f.genres.length > 1 ? 'Жанры: ' + f.genres.length : f.genres[0]}
-      description={f.genres.length ? f.genres.join(', ') + (f.genres.length > 1 ? (f.allGenres ? ' · Все выбранные (И)' : ' · Любой выбранный (ИЛИ)') : '') : undefined}>{() => <>
-      <button onClick={() => change({...f,genres:[],allGenres:false})}>Все жанры</button>
-      <label><input type="checkbox" checked={f.allGenres} onChange={e=>change({...f,allGenres:e.target.checked})}/>Все выбранные (И)</label>
-      <small>{f.allGenres ? 'Совпадают все жанры' : 'Совпадает любой жанр (ИЛИ)'}</small>
-      {genres.map(g=><label key={g}><input type="checkbox" checked={f.genres.includes(g)} onChange={e=>change({...f,genres:e.target.checked?[...f.genres,g]:f.genres.filter(item=>item!==g)})}/>{g.charAt(0).toLocaleUpperCase('ru')+g.slice(1)}</label>)}</>}</CatalogMenu>
+    <CatalogCategoryMenu category={f.category} change={category => change({ ...f, category })} />
+    <CatalogGenresMenu genres={genres} value={f} change={value => change({ ...f, ...value })} />
     {single('availability', 'Наличие на диске', [
       ['', 'Любое наличие'],
       ['available', availabilityLabels.available, 'film', 'disk-available'],
       ['downloading', availabilityLabels.downloading, 'film', 'disk-downloading'],
+      ['interrupted', availabilityLabels.interrupted, 'film', 'disk-missing'],
       ['missing', availabilityLabels.missing, 'film', 'disk-missing'],
     ])}
     {single('watch', 'Статус просмотра', [

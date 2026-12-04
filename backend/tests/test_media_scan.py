@@ -1,12 +1,20 @@
+from contextlib import closing
 from pathlib import Path
+from threading import Event
 from time import monotonic, sleep
 
 from fastapi.testclient import TestClient
 import pytest
 
+from app.clients.replicate_gemini import ReplicateGeminiClient
+from app.clients.tmdb import TMDBClient
+from app.core.cancellation import OperationCancelled
+from app.database import MovieDatabase, SQL_DIR
 from app.main import create_app
+from app.repositories.movies import MovieRepository
 from app.services import media_sync
 from app.services.media_scan import scan_media
+from app.services.telegram_delivery import TelegramDeliveryError, build_movie_file_name
 
 
 def touch(root, relative):
@@ -18,9 +26,9 @@ def touch(root, relative):
 
 def test_scan_recognizes_video_iso_and_optical_structures_as_copies(tmp_path):
     for relative in (
-        "CL-000001_Film.MKV", "CL-000001_Film.iso", "notes.txt",
+        "Фильм - Film (2020) [CL-000001].MKV", "Фильм - Film (2020) [CL-000001].iso", "notes.txt",
         "DVD/VIDEO_TS/VIDEO_TS.IFO", "DVD/VIDEO_TS/VTS_01_1.VOB",
-        "CL-000002_BD/BDMV/index.bdmv", "CL-000002_BD/BDMV/STREAM/00001.m2ts",
+        "Диск - Disc (2000) [CL-000002]/BDMV/index.bdmv", "Диск - Disc (2000) [CL-000002]/BDMV/STREAM/00001.m2ts",
         "Incomplete/BDMV/index.bdmv",
     ):
         touch(tmp_path, relative)
@@ -29,10 +37,10 @@ def test_scan_recognizes_video_iso_and_optical_structures_as_copies(tmp_path):
 
     assert not result.errors
     assert {(copy.name, copy.kind, copy.status, copy.cl_id) for copy in result.copies} == {
-        ("CL-000001_Film.MKV", "video", "available", "CL-000001"),
-        ("CL-000001_Film.iso", "iso", "available", "CL-000001"),
+        ("Фильм - Film (2020) [CL-000001].MKV", "video", "available", "CL-000001"),
+        ("Фильм - Film (2020) [CL-000001].iso", "iso", "available", "CL-000001"),
         ("DVD", "dvd", "available", None),
-        ("CL-000002_BD", "bluray", "available", "CL-000002"),
+        ("Диск - Disc (2000) [CL-000002]", "bluray", "available", "CL-000002"),
         ("Incomplete", "bluray", "unknown", None),
     }
 
@@ -50,6 +58,24 @@ def test_qb_suffix_marks_copy_as_downloading_until_next_scan(tmp_path):
     for path in (video, iso, dvd, bd):
         path.rename(path.with_suffix(""))
     assert [copy.status for copy in scan_media(tmp_path).copies] == ["available"] * 4
+
+
+def test_generated_name_round_trips_and_optical_folder_counts_once(tmp_path):
+    name = build_movie_file_name(1234567, 'Фильм: /тест. ', '', 2017)
+    assert name == "Фильм тест - Фильм тест (2017) [CL-1234567]"
+    touch(tmp_path, f"{name}/VIDEO_TS/VIDEO_TS.IFO")
+    touch(tmp_path, f"{name}/VIDEO_TS/title.vob")
+    touch(tmp_path, f"{name}/extras/nested/file.bin.!qb")
+    touch(tmp_path, f"{name}/extras/trailer.mp4")
+    copy, = scan_media(tmp_path).copies
+    assert (copy.name, copy.cl_id, copy.status) == (name, "CL-1234567", "downloading")
+    for excluded in ("VIDEO_TS", "extras"):
+        partial = scan_media(tmp_path, excluded=(Path(name) / excluded,))
+        assert partial.errors
+        assert [item.status for item in partial.copies] == ["unknown"]
+    for movie_id, year in [(None, 2017), (1, None)]:
+        with pytest.raises(TelegramDeliveryError):
+            build_movie_file_name(movie_id, "Фильм", "", year)
 
 
 def test_exclusions_skip_subtrees_by_full_path_and_report_unreadable_paths(tmp_path, monkeypatch):
@@ -74,7 +100,7 @@ def test_exclusions_skip_subtrees_by_full_path_and_report_unreadable_paths(tmp_p
 
 def test_sync_settings_and_main_action_refresh_catalog_without_ai_for_known_id(tmp_path):
     root = tmp_path / "films"
-    film = touch(root, "CL-000004_Ex_Machina.mkv")
+    film = touch(root, "Из машины - Ex Machina (2014) [CL-000004].mkv")
     touch(root, "Excluded/Unknown.mp4")
     seed = Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql"
     route = "/api/agents/movie-librarian-1/media-sync"
@@ -98,8 +124,12 @@ def test_sync_settings_and_main_action_refresh_catalog_without_ai_for_known_id(t
             sleep(0.02)
             job = client.get(job_path).json()
         assert job["status"] == "completed", job
-        assert job["result"] == {"matched": 1, "pending": [], "errors": {}}
-        assert any(log["message"].startswith("[100%]") for log in job["logs"])
+        assert job["result"]["matched"] == 1
+        assert not job["result"]["pending"] and not job["result"]["errors"]
+        assert job["result"]["summary"]["counts"] == {"available": 4, "downloading": 1, "interrupted": 0}
+        assert job["progress"] == {"phase": "done", "processed": 1, "limited": True}
+        assert job["items"] == [{"name": film.name, "standard": True}]
+        assert client.get(job_path, params={"after": 1}).json()["items"] == []
         assert client.get("/api/movies/4").json()["availability"] == "available"
         film.rename(film.with_suffix(".mkv.!qb"))
         client.post(route).raise_for_status()
@@ -109,43 +139,156 @@ def test_sync_settings_and_main_action_refresh_catalog_without_ai_for_known_id(t
         assert film.with_suffix(".mkv.!qb").exists()
 
 
-def test_manual_sync_activates_periodic_availability_checks(tmp_path, monkeypatch):
-    monkeypatch.setattr(media_sync, "MEDIA_SYNC_INTERVAL_SECONDS", 0.05)
+def wait_job(client, url):
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        job = client.get(url).json()
+        if job["status"] not in {"pending", "running", "stopping"}:
+            return job
+        sleep(0.01)
+    pytest.fail("Проверка не завершилась")
+
+
+@pytest.mark.parametrize("phase,expected", [("discovery", "cancelled"), ("saving", "cancelled"), ("done", "completed")])
+def test_manual_sync_stop_races_and_restart(tmp_path, monkeypatch, phase, expected):
+    from app.api.routes import movie_librarian as routes
+
     root = tmp_path / "films"
-    film = touch(root, "CL-000004_Ex_Machina.mkv")
+    touch(root, "Из машины - Ex Machina (2014) [CL-000004].mkv")
+    entered, release = Event(), Event()
+    calls = []
+    original = routes.sync_media
+
+    def controlled(*args, progress, **kwargs):
+        calls.append(True)
+
+        def notify(update):
+            progress(update)
+            if isinstance(update, dict) and (update.get("phase") == phase or
+                                             (phase == "discovery" and "item" in update)):
+                entered.set()
+                assert release.wait(5)
+
+        return original(*args, progress=notify, **kwargs)
+
+    monkeypatch.setattr(routes, "sync_media", controlled)
     seed = Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql"
     route = "/api/agents/movie-librarian-1/media-sync"
     with TestClient(create_app(tmp_path / "test.db", seed_path=seed)) as client:
-        client.put(f"{route}/settings", json={"root": str(root)}).raise_for_status()
-        assert client.app.state.media_sync_scheduler.worker is None
-        client.post(route).raise_for_status()
+        assert client.post(route + "/jobs").status_code == 409
+        client.put(route + "/settings", json={"root": str(root)}).raise_for_status()
+        client.get(route + "/settings").raise_for_status()
+        assert calls == []
+        url = route + "/jobs/" + client.post(route + "/jobs").json()["job_id"]
+        try:
+            assert entered.wait(5)
+            assert client.get(route + "/jobs/active").json()["job_id"] == url.rsplit("/", 1)[1]
+            assert client.post(route + "/jobs").status_code == 409
+            assert client.post(route).status_code == 409
+            assert client.put(route + "/settings", json={"root": ""}).status_code == 409
+            assert client.post(url + "/cancel").json()["status"] == "stopping"
+        finally:
+            release.set()
+        assert wait_job(client, url)["status"] == expected
+        assert client.get(route + "/jobs/active").json() is None
+        assert client.post(url + "/cancel").json()["status"] == expected
+        assert client.get("/api/movies/4").json()["availability"] == ("missing" if expected == "cancelled" else "available")
+        second = client.post(route + "/jobs")
+        assert wait_job(client, route + "/jobs/" + second.json()["job_id"])["status"] == "completed"
+        root.rename(tmp_path / "offline")
+        third = client.post(route + "/jobs")
+        failed = wait_job(client, route + "/jobs/" + third.json()["job_id"])
+        assert failed["status"] == "failed" and failed["result"] is None
         assert client.get("/api/movies/4").json()["availability"] == "available"
-        touch(root, "Unknown film.mkv")
-        film.rename(film.with_suffix(".mkv.!qb"))
-        deadline = monotonic() + 3
-        while monotonic() < deadline:
-            if client.get("/api/movies/4").json()["availability"] == "downloading":
-                break
-            sleep(0.02)
-        else:
-            raise AssertionError("Automatic availability check did not update the catalog")
 
 
-def test_ready_copy_replaces_pathless_download_status_even_if_import_fails(tmp_path):
+def test_cancel_during_sql_write_rolls_back(tmp_path, monkeypatch):
+    db = MovieDatabase(tmp_path / "movies.db")
+    db.initialize()
+    db.seed(Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql")
+    movies = MovieRepository(db)
     root = tmp_path / "films"
-    film = touch(root, "CL-000004_Ex_Machina.mkv")
+    copy = touch(root, "Из машины - Ex Machina (2014) [CL-000004].mkv.!qb")
+    media_sync.sync_media(movies, root, ())
+    copy.rename(copy.with_suffix(""))
+    connect = db.connect
+    cancelled = Event()
+
+    def traced_connect():
+        connection = connect()
+        def trace(statement):
+            if statement.startswith("INSERT INTO movie_files"):
+                cancelled.set()
+        connection.set_trace_callback(trace)
+        return connection
+
+    monkeypatch.setattr(db, "connect", traced_connect)
+    with pytest.raises(OperationCancelled):
+        media_sync.sync_media(movies, root, (), cancelled=cancelled.is_set)
+    assert movies.get_movie(4)["availability"] == "downloading"
+    with connect() as connection:
+        assert connection.execute("SELECT file_path FROM movie_files WHERE scan_root = ?", (str(root),)).fetchone()[0] == str(copy)
+
+
+def test_progress_delivers_discovered_names_in_pages(tmp_path):
+    root = tmp_path / "films"
+    for i in range(203):
+        touch(root, f"Demo {i}.mkv")
+    route = "/api/agents/movie-librarian-1/media-sync"
+    with TestClient(create_app(tmp_path / "test.db")) as client:
+        client.put(route + "/settings", json={"root": str(root)}).raise_for_status()
+        url = route + "/jobs/" + client.post(route + "/jobs").json()["job_id"]
+        assert wait_job(client, url)["status"] == "completed"
+        first = client.get(url, params={"after": 0}).json()
+        last = client.get(url, params={"after": 200}).json()
+        assert len(first["items"]) == 200 and first["result"] is None
+        names = first["items"] + last["items"]
+        assert len({item["name"] for item in names}) == first["discovered"] == 203
+        assert all(not item["standard"] for item in names)
+        assert len(last["result"]["pending"]) == 203
+
+
+def test_summary_matches_personal_catalog_and_counts_uncatalogued_copies(tmp_path):
+    root = tmp_path / "media"
+    touch(root, "Экземпляр - Copy (2020) [CL-000004].mkv")
+    touch(root, "sub/Экземпляр - Copy (2020) [CL-000004].iso")
+    touch(root, "Экземпляр - Copy (2020) [CL-000002].mkv.!qb")
+    lost = touch(root, "Экземпляр - Copy (2020) [CL-000003].mkv.!qb")
+    touch(root, "old/Old.mkv")
+    unknown = touch(root, "sub/Фильм - Film (2020) [CL-999999].mkv")
+    seed = Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql"
+    route = "/api/agents/movie-librarian-1/media-sync"
+    with TestClient(create_app(tmp_path / "test.db", seed_path=seed)) as client:
+        with client.app.state.movie_repository.database.connect() as connection:
+            connection.execute("DELETE FROM movie_files")
+            connection.execute("UPDATE movie_user_data SET library_owner_id = NULL WHERE movie_id = 4")
+        client.put(route + "/settings", json={"root": str(root)}).raise_for_status()
+        client.post(route).raise_for_status()
+        lost.unlink()
+        touch(root, "Экземпляр - Copy (2020) [CL-000001].mkv")
+        result = client.post(route).json()
+        assert result["matched"] == 4
+        assert result["summary"]["counts"] == {"available": 1, "downloading": 1, "interrupted": 1}
+        for status, count in result["summary"]["counts"].items():
+            films = client.get("/api/movies", params={"personalLibrary": True, "availability": status}).json()
+            assert len(films) == count
+        assert result["summary"]["uncatalogued"] == [
+            {"name": unknown.name, "path": f"sub/{unknown.name}", "reason": "unknown_id"},
+            {"name": "Old.mkv", "path": "old/Old.mkv", "reason": "invalid_name"},
+        ]
+
+
+def test_ready_copy_replaces_pathless_download_status(tmp_path):
+    root = tmp_path / "films"
+    film = touch(root, "Из машины - Ex Machina (2014) [CL-000004].mkv")
     unknown = touch(root, "Unknown film.mkv")
     seed = Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql"
-
-    def unavailable_importer():
-        raise RuntimeError("import unavailable")
 
     with TestClient(create_app(tmp_path / "test.db", seed_path=seed)) as client:
         movies = client.app.state.movie_repository
         with movies.database.connect() as connection:
             connection.execute("UPDATE movie_files SET status = 'downloading' WHERE movie_id = 4")
-        with pytest.raises(RuntimeError, match="import unavailable"):
-            media_sync.sync_media(movies, root, (), unavailable_importer)
+        media_sync.sync_media(movies, root, ())
         assert movies.get_movie(4)["availability"] == "available"
         film.unlink()
         unknown.unlink()
@@ -153,25 +296,157 @@ def test_ready_copy_replaces_pathless_download_status_even_if_import_fails(tmp_p
         assert movies.get_movie(4)["availability"] == "missing"
 
 
-def test_existing_unlinked_files_do_not_restart_import(tmp_path):
+def test_only_canonical_catalog_ids_match(tmp_path):
     root = tmp_path / "films"
-    touch(root, "CL-000004_Ex_Machina.mkv")
-    touch(root, "Old film.mkv")
+    names = ["CL-000004_Ex_Machina.mkv", "Ex Machina (2014).mkv",
+             "Фильм - Film (2020) [CL-999999].iso",
+             "Из машины - Ex Machina (2014) [CL-000004]/other.mp4"]
+    for name in names:
+        touch(root, name)
     seed = Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql"
-    attempted = []
-
-    class Importer:
-        def run(self, names, *args, **kwargs):
-            attempted.extend(names)
-            return {"items": [{"input_text": name, "movie_id": None} for name in names]}
-
     with TestClient(create_app(tmp_path / "test.db", seed_path=seed)) as client:
         movies = client.app.state.movie_repository
-        media_sync.sync_media(movies, root, ())
-        first = media_sync.sync_media(movies, root, (), Importer)
-        assert first["pending"] == ["Old film.mkv"]
-        assert attempted == []
-        touch(root, "New film.mkv")
-        media_sync.sync_media(movies, root, (), Importer)
-        media_sync.sync_media(movies, root, (), Importer)
-        assert attempted == ["New film"]
+        for _ in range(2):
+            result = media_sync.sync_media(movies, root, ())
+            assert result["matched"] == 0
+            assert len(result["pending"]) == len(names)
+            assert any("Идентификатор не найден в каталоге" in item for item in result["pending"])
+
+
+def test_physical_status_transitions_persist_across_scans_and_restart(tmp_path):
+    root = tmp_path / "films"
+    other = tmp_path / "other"
+    other.mkdir()
+    name = "Из машины - Ex Machina (2014) [CL-000004]"
+    db = MovieDatabase(tmp_path / "movies.db")
+    db.initialize()
+    db.seed(Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql")
+    movies = MovieRepository(db)
+
+    def check(expected, folder=root, excluded=()):
+        result = media_sync.sync_media(movies, folder, excluded)
+        assert not result["errors"]
+        assert movies.get_movie(4)["availability"] == expected
+        assert 4 in {m["id"] for m in movies.list_movies(availability=expected)}
+
+    video = touch(root, name + ".mp4")
+    partial = touch(root, "sub/" + name + ".mkv.!qb")
+    disc = touch(root, name + "/BDMV/STREAM/file.m2ts.!qb")
+    check("available")
+    video.unlink()
+    check("downloading")
+    disc.unlink()
+    check("downloading")
+    partial.unlink()
+    check("downloading", excluded=(Path("sub"),))
+    check("downloading", folder=other)
+    assert media_sync.sync_media(movies, tmp_path / "unreadable", ())["errors"]
+    assert movies.get_movie(4)["availability"] == "downloading"
+    movies = MovieRepository(MovieDatabase(db.path))
+    check("interrupted")
+    check("interrupted")
+    touch(root, name + ".iso")
+    check("available")
+    (root / (name + ".iso")).unlink()
+    check("missing")
+    disc.touch()
+    check("downloading")
+    check("downloading", excluded=(Path(name) / "unused",))
+    with db.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM movie_files WHERE movie_id = 4 AND observation = 'copy'").fetchone()[0] == 1
+    disc.unlink()
+    check("interrupted")
+    with TestClient(create_app(db.path)) as client:
+        result = client.get("/api/movies", params={"availability": "interrupted"})
+        assert result.status_code == 200
+        assert [m["id"] for m in result.json()] == [4]
+
+
+def test_upgrade_keeps_only_confirmed_physical_evidence_and_backs_up(tmp_path):
+    db = MovieDatabase(tmp_path / "catalog.db")
+    root = tmp_path / "media"
+    root.mkdir()
+    with db.connect() as connection:
+        for script in sorted(SQL_DIR.glob("*.sql")):
+            if int(script.name[:3]) < 16:
+                connection.executescript(script.read_text(encoding="utf-8"))
+        for movie_id, name in enumerate(
+            (None, "CL-000002_old.mkv.!qb", "Фильм - Film (2020) [CL-000003].mkv.!qb"), 1
+        ):
+            connection.execute("INSERT INTO movies(id,title,original_title,release_year) VALUES (?, 'Фильм','Film',2020)",
+                               (movie_id,))
+            connection.execute("INSERT INTO movie_user_data(movie_id, comment) VALUES (?, 'сохранить')", (movie_id,))
+            connection.execute("INSERT INTO movie_files(movie_id,file_path,file_format,scan_root,status) "
+                               "VALUES (?, ?, 'video', ?, 'downloading')",
+                               (movie_id, str(root / name) if name else None, str(root) if name else None))
+    db.initialize()
+    db.initialize()
+    backup, = tmp_path.glob("catalog.db.pre-016-*.bak")
+    with MovieDatabase(backup).connect() as connection:
+        assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 15
+        assert connection.execute("SELECT count(*) FROM movie_files").fetchone()[0] == 3
+    movies = MovieRepository(db)
+    assert [movies.get_movie(i)["availability"] for i in (1, 2, 3)] == ["missing", "missing", "downloading"]
+    media_sync.sync_media(movies, root, ())
+    assert [movies.get_movie(i)["availability"] for i in (1, 2, 3)] == ["missing", "missing", "interrupted"]
+    assert movies.get_movie(3)["user_data"]["comment"] == "сохранить"
+
+
+@pytest.mark.parametrize(
+    "folder, components, unfinished",
+    [
+        ("VIDEO_TS", ("VIDEO_TS.IFO", "title.vob"), ("deep/one.vob.!qb", "two.vob.!qb")),
+        ("BDMV", ("index.bdmv", "STREAM/title.m2ts"), ("STREAM/deep/one.m2ts.!qb", "STREAM/two.m2ts.!qb")),
+    ],
+)
+def test_optical_sync_is_repeatable_and_preserves_history(tmp_path, monkeypatch, folder, components, unfinished):
+    root = tmp_path / "films"
+    name = "Из машины - Ex Machina (2014) [CL-000004]"
+    structure = root / name / folder
+    for relative in (*components, *unfinished):
+        touch(structure, relative).write_bytes(relative.encode())
+    seed = Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql"
+    route = "/api/agents/movie-librarian-1/media-sync"
+
+    def unexpected_call():
+        pytest.fail("Синхронизация вызвала внешний API")
+
+    monkeypatch.setattr(TMDBClient, "from_environment", unexpected_call)
+    monkeypatch.setattr(ReplicateGeminiClient, "from_environment", unexpected_call)
+    with TestClient(create_app(tmp_path / "test.db", seed_path=seed)) as client:
+        db = client.app.state.movie_repository.database
+        with closing(db.connect()) as connection, connection:
+            connection.execute("UPDATE movie_user_data SET comment = 'сохранить' WHERE movie_id = 4")
+            connection.execute("INSERT INTO movie_download_requests(tmdb_movie_id, local_movie_id, title) "
+                               "VALUES (264660, 4, 'Ex Machina')")
+        client.put(route + "/settings", json={"root": str(root)}).raise_for_status()
+
+        def history():
+            with closing(db.connect()) as connection:
+                return [line for line in connection.iterdump() if not line.startswith('INSERT INTO "movie_files"')]
+
+        before = history()
+        for status in ("downloading", "interrupted", "available", "missing"):
+            if status == "interrupted":
+                for relative in unfinished:
+                    partial = structure / relative
+                    partial.rename(partial.with_suffix(""))
+                (structure / components[0]).unlink()
+            elif status == "available":
+                touch(structure, components[0]).write_bytes(components[0].encode())
+            elif status == "missing":
+                (structure / components[0]).unlink()
+            disk_files = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+            for _ in range(2):
+                url = route + "/jobs/" + client.post(route + "/jobs").json()["job_id"]
+                job = wait_job(client, url)
+                assert job["status"] == "completed", job
+                assert job["items"] == [{"name": name, "standard": True}]
+                assert client.get("/api/movies/4").json()["availability"] == status
+                assert history() == before
+                with closing(db.connect()) as connection:
+                    count = connection.execute(
+                        "SELECT COUNT(*) FROM movie_files WHERE movie_id = 4 AND observation = 'copy'"
+                    ).fetchone()[0]
+                    assert count == int(status in {"available", "downloading"})
+            assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()} == disk_files

@@ -57,12 +57,58 @@ class FilmographyService:
     def get_work(self, media_type: FilmographyMediaType, tmdb_id: int) -> dict[str, Any]:
         def fetch() -> dict[str, Any]:
             data = TMDBClient.from_environment().get_filmography_work(media_type, tmdb_id)
-            work = self._project_work(data, media_type)
+            work = self.project_work(data, media_type)
             if work is None or work["tmdb_movie_id"] != tmdb_id:
                 raise TMDBAPIError("TMDB returned incomplete or mismatched work data")
             return work
 
         return self._load((media_type, tmdb_id), fetch)
+
+    def get_genres(
+        self, media_type: FilmographyMediaType, tmdb: TMDBClient | None = None,
+    ) -> list[dict[str, Any]]:
+        def fetch() -> list[dict[str, Any]]:
+            client = tmdb if tmdb is not None else TMDBClient.from_environment()
+            genres = client.get_genres(media_type).get("genres")
+            if not isinstance(genres, list) or not genres:
+                raise TMDBAPIError("TMDB returned an incomplete genre dictionary")
+            return genres
+
+        return self._load((f"genres-{media_type}", 0), fetch)
+
+    def get_constraint_options(self) -> dict[str, Any]:
+        def fetch() -> dict[str, Any]:
+            tmdb = TMDBClient.from_environment()
+            countries = tmdb.get_countries()
+            languages = tmdb.get_languages()
+            if not isinstance(countries, list) or not isinstance(languages, list):
+                raise TMDBAPIError("TMDB returned incomplete recommendation dictionaries")
+            certifications_by_type = {}
+            certifications: dict[str, list[str]] = {}
+            for media_type in ("movie", "tv"):
+                by_country = tmdb.get_certifications(media_type).get("certifications")
+                if not isinstance(by_country, dict):
+                    raise TMDBAPIError("TMDB returned incomplete certification dictionaries")
+                certifications_by_type[media_type] = {
+                    country: list(dict.fromkeys(item["certification"] for item in entries if item.get("certification")))
+                    for country, entries in by_country.items()
+                }
+                for country, ratings in certifications_by_type[media_type].items():
+                    certifications[country] = list(dict.fromkeys(certifications.get(country, []) + ratings))
+            return {
+                "countries": {
+                    item["iso_3166_1"]: item.get("native_name") or item.get("english_name")
+                    for item in countries if item.get("iso_3166_1")
+                },
+                "languages": {
+                    item["iso_639_1"]: item.get("name") or item.get("english_name")
+                    for item in languages if item.get("iso_639_1")
+                },
+                "certifications": certifications,
+                "certificationsByType": certifications_by_type,
+            }
+
+        return self._load(("constraint-options", 0), fetch)
 
     def _load(
         self, key: tuple[str, int], fetch: Callable[[], Any]
@@ -115,7 +161,7 @@ class FilmographyService:
                 media_type = item.get("media_type")
                 if media_type not in ("movie", "tv"):
                     continue
-                work = self._project_work(item, media_type)
+                work = self.project_work(item, media_type)
                 if work is None:
                     continue
                 credit = (item.get("character"), item.get("department"), item.get("job"))
@@ -127,10 +173,7 @@ class FilmographyService:
                 if genre_ids and not work["genres"]:
                     if media_type not in genres_by_type:
                         try:
-                            genres = self._load(
-                                (f"genres-{media_type}", 0),
-                                lambda: tmdb.get_genres(media_type)["genres"],
-                            )
+                            genres = self.get_genres(media_type, tmdb)
                         except TMDBAPIError:
                             genres = []
                         genres_by_type[media_type] = {
@@ -149,7 +192,7 @@ class FilmographyService:
         return sorted(credits, key=lambda item: (-(item["release_year"] or 0), item["title"]))
 
     @staticmethod
-    def _project_work(item: dict[str, Any], media_type: FilmographyMediaType) -> dict[str, Any] | None:
+    def project_work(item: dict[str, Any], media_type: FilmographyMediaType) -> dict[str, Any] | None:
         if media_type == "movie":
             title = item.get("title")
             original_title = item.get("original_title")
@@ -160,9 +203,9 @@ class FilmographyService:
             date = item.get("first_air_date")
         tmdb_id = item.get("id")
         title = title or original_title
-        if not isinstance(tmdb_id, int) or tmdb_id <= 0 or not title:
+        if type(tmdb_id) is not int or tmdb_id <= 0 or not isinstance(title, str) or not title.strip():
             return None
-        year = (date or "")[:4]
+        year = date[:4] if isinstance(date, str) else ""
         poster = item.get("poster_path")
         return {
             "media_type": media_type,

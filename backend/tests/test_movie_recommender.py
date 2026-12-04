@@ -197,7 +197,7 @@ class FakeLibrarian:
 
 
 class FakeProfileBuilder:
-    def build(self):
+    def build(self, *, include_movie_dna=True):
         return {
             "format": "cinelibrary.taste-profile.v1",
             "doNotRecommend": [{"tmdbId": 1, "title": "Просмотренный"}],

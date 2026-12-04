@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from app.clients.replicate_gemini import ReplicateAPIError, ReplicateGeminiClient
 from app.clients.tmdb import TMDBAPIError, TMDBClient
 from app.core.cancellation import OperationCancelled
-from app.repositories.movies import MovieRepository
+from app.repositories.movies import MovieRepository, tmdb_source_types
 from app.schemas.movie_research import (
     MovieIdentification,
     MovieLibrarianResult,
@@ -103,10 +103,15 @@ class MovieLibrarian:
                 issues=[identification.reason],
             )
 
+        return self.prepare_identified_movie(identification)
+
+    def prepare_identified_movie(
+        self, identification: MovieIdentification, *, bundle: dict[str, Any] | None = None,
+    ) -> MovieLibrarianResult:
         existing = self.repository.find_by_tmdb_id(identification.tmdb_id)
-        if existing is not None:
+        if existing is not None and "tv" not in tmdb_source_types(existing):
             return MovieLibrarianResult(
-                inputText=movie_input,
+                inputText=identification.input_text,
                 status="already_exists",
                 identification=identification,
                 movie=None,
@@ -116,14 +121,14 @@ class MovieLibrarian:
             )
 
         card, sources = self.builder.build(
-            self.tmdb.get_movie_bundle(identification.tmdb_id)
+            bundle if bundle is not None else self.tmdb.get_movie_bundle(identification.tmdb_id)
         )
         if card.tmdb_id != identification.tmdb_id:
             raise MovieCardBuilderError(
                 "TMDB card ID does not match the identified movie"
             )
         return MovieLibrarianResult(
-            inputText=movie_input,
+            inputText=identification.input_text,
             status="draft_ready",
             identification=identification,
             movie=card,

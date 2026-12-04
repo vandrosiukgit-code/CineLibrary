@@ -1,4 +1,4 @@
-export type AvailabilityStatus = 'available' | 'downloading' | 'missing'
+export type AvailabilityStatus = 'available' | 'downloading' | 'interrupted' | 'missing'
 
 export type CreditType =
   | 'director'

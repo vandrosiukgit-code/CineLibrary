@@ -2,7 +2,9 @@ import re
 from collections import defaultdict
 from math import fsum
 
-from app.schemas.recommendations import RecommendationBreakdown, RecommendationMatch, ReferenceMovie, SuggestedMovie
+from app.schemas.recommendations import (
+    RecommendationBreakdown, RecommendationMatch, ReferenceMovie, StructuredRecommendationRequest, SuggestedMovie,
+)
 from app.services.movie_dna import MovieDNAService
 
 
@@ -13,15 +15,100 @@ MIN_FEATURE_COVERAGE = 0.5
 ReferenceProfiles = dict[str, dict[int, tuple[str, float]]]
 
 
+def tmdb_genre_ids(metadata: dict) -> set[int] | None:
+    entries = metadata.get("genres")
+    if not isinstance(entries, list) or not entries:
+        return None
+    if any(not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] <= 0 for item in entries):
+        return None
+    return {item["id"] for item in entries}
+
+
+def verified_tmdb_rating(metadata: dict) -> float | None:
+    count, average = metadata.get("vote_count"), metadata.get("vote_average")
+    if type(count) is int and count > 0 and type(average) in (int, float) and 0 <= average <= 10:
+        return float(average)
+    return None
+
+
+def _certifications(metadata: dict, media_type: str, country: str) -> set[str]:
+    key = "content_ratings" if media_type == "tv" else "release_dates"
+    response = metadata.get(key)
+    if not isinstance(response, dict):
+        return set()
+    ratings = set()
+    for record in response.get("results") or []:
+        if not isinstance(record, dict) or record.get("iso_3166_1") != country:
+            continue
+        values = [record.get("rating")] if media_type == "tv" else [
+            release.get("certification") for release in record.get("release_dates") or []
+            if isinstance(release, dict)
+        ]
+        ratings.update(value.strip() for value in values if isinstance(value, str) and value.strip())
+    return ratings
+
+
+def strict_rejection(
+    request: StructuredRecommendationRequest, media_type: str, year: int | None,
+    genres: set[int] | None, metadata: dict,
+) -> str | None:
+    filters = request.constraints
+    if filters.category in ("movie", "tv") and media_type != filters.category:
+        return "Не подошла категория"
+    if filters.category in ("movie", "doc") or request.genres.required or request.genres.excluded:
+        if genres is None:
+            return "TMDB не подтвердил жанры"
+        if filters.category == "movie" and 99 in genres or filters.category == "doc" and 99 not in genres:
+            return "Не подошла категория"
+        if not set(request.genres.required).issubset(genres) or set(request.genres.excluded) & genres:
+            return "Не подошли обязательные или исключённые жанры"
+    if filters.year_from is not None or filters.year_to is not None:
+        if year is None:
+            return "TMDB не подтвердил год выпуска"
+        if (filters.year_from is not None and year < filters.year_from
+                or filters.year_to is not None and year > filters.year_to):
+            return "Год выпуска за пределами диапазона"
+    if filters.country:
+        countries = {
+            item["iso_3166_1"] for item in metadata.get("production_countries") or []
+            if isinstance(item, dict) and isinstance(item.get("iso_3166_1"), str) and item["iso_3166_1"]
+        }
+        if not countries:
+            return "TMDB не подтвердил страну производства"
+        if filters.country not in countries:
+            return "Не подошла страна производства"
+    if filters.original_language:
+        language = metadata.get("original_language")
+        if not language:
+            return "TMDB не подтвердил оригинальный язык"
+        if language != filters.original_language:
+            return "Не подошёл оригинальный язык"
+    if filters.age_rating:
+        age = filters.age_rating
+        ratings = _certifications(metadata, media_type, age.country)
+        if not ratings:
+            return "TMDB не подтвердил возрастной рейтинг для указанной страны"
+        if age.rating not in ratings:
+            return "Не подошёл возрастной рейтинг"
+    if filters.min_tmdb_rating is not None:
+        rating = verified_tmdb_rating(metadata)
+        if rating is None:
+            return "TMDB не подтвердил пользовательский рейтинг"
+        if rating < filters.min_tmdb_rating:
+            return "Пользовательский рейтинг TMDB ниже порога"
+    return None
+
+
 def build_reference_profiles(
     movie_dna: MovieDNAService, references: list[ReferenceMovie]
 ) -> ReferenceProfiles:
     profiles = {}
-    genomes = {tmdb_id: movie_dna.get(tmdb_id) for tmdb_id in {ref.tmdb_id for ref in references}}
+    movie_references = [ref for ref in references if ref.media_type != "tv"]
+    genomes = {tmdb_id: movie_dna.get(tmdb_id) for tmdb_id in {ref.tmdb_id for ref in movie_references}}
     for relation in ("similar", "avoid"):
         totals: dict[int, list[float]] = defaultdict(list)
         names = {}
-        ids = {ref.tmdb_id for ref in references if ref.relation == relation}
+        ids = {ref.tmdb_id for ref in movie_references if ref.relation == relation}
         for tmdb_id in sorted(ids):
             genome = genomes[tmdb_id]
             if genome["status"] != "found":

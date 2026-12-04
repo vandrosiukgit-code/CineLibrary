@@ -117,7 +117,7 @@ def main(port: int = 18080):
             show_state(db, f"at {method}")
             text = payload.get("text") or payload["caption"]
             print("transport:", method, repr(text), flush=True)
-            if "CL-000002_Arrival" in text:
+            if "[CL-000002]" in text:
                 return {"ok": False, "description": "Demo delivery refused"}
             return {"ok": True, "result": {"message_id": 101}}
 

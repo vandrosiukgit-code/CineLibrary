@@ -74,15 +74,26 @@ def test_reference_views_do_not_write_to_sqlite(tmp_path, monkeypatch):
         assert parse_qs(parts.query) == {"language": ["ru-RU"]}
         calls[parts.path] += 1
         _, _, media_type, tmdb_id, *extra = parts.path.split("/")
+        if media_type == "genre":
+            assert tmdb_id in ("movie", "tv") and extra == ["list"]
+            specific = {"id": 878, "name": "Фантастика"} if tmdb_id == "movie" else {
+                "id": 10765, "name": "НФ и фэнтези"
+            }
+            return {"genres": [{"id": 18, "name": "Драма"}, {"id": 99, "name": "Документальный"}, specific]}
         tmdb_id = int(tmdb_id)
         if media_type == "person":
             assert extra == ["combined_credits"]
+            def credit(kind, number):
+                work = upstream_work(kind, number)
+                del work["genres"]
+                work["genre_ids"] = [18, 99] if kind == "tv" else [18]
+                return work
             return {
                 "cast": [
-                    upstream_work(kind, number)
+                    credit(kind, number)
                     for kind, number in (("movie", tmdb_id * 10), ("tv", tmdb_id * 10))
                 ],
-                "crew": [upstream_work("movie", tmdb_id * 10 + offset) for offset in range(1, 4)],
+                "crew": [credit("movie", tmdb_id * 10 + offset) for offset in range(1, 4)],
             }
         assert media_type in ("movie", "tv") and not extra
         return upstream_work(media_type, tmdb_id)
@@ -101,6 +112,10 @@ def test_reference_views_do_not_write_to_sqlite(tmp_path, monkeypatch):
     before = snapshot(database)
     with TestClient(create_app(database.path)) as client:
         statements.clear()
+        dictionary = client.get("/api/movies/tmdb-genres")
+        assert dictionary.status_code == 200
+        assert [genre["id"] for genre in dictionary.json()["movie"]] == [18, 99, 878]
+        assert [genre["id"] for genre in dictionary.json()["tv"]] == [18, 99, 10765]
         keys = set()
         for person_id in range(1, 21):
             response = client.get(f"/api/people/{person_id}")
@@ -114,6 +129,8 @@ def test_reference_views_do_not_write_to_sqlite(tmp_path, monkeypatch):
                 )
                 assert (movie["localMovieId"], movie["inLibrary"], movie["voteAverage"]) == (1, True, 0)
                 assert (tv["localMovieId"], tv["inLibrary"], tv["voteAverage"]) == (None, False, None)
+                assert movie["genres"] == ["Драма"] and not movie["documentary"]
+                assert tv["genres"] == ["Драма", "Документальный"] and tv["documentary"]
             assert client.get(f"/api/people/{person_id}").json() == response.json()
             for item in items:
                 key = (item["mediaType"], item["tmdbMovieId"])
@@ -130,7 +147,8 @@ def test_reference_views_do_not_write_to_sqlite(tmp_path, monkeypatch):
                 assert client.get(url).json() == work
 
         assert len(keys) == 100
-        assert len(calls) == 120 and set(calls.values()) == {1}
+        assert client.get("/api/movies/tmdb-genres").json() == dictionary.json()
+        assert len(calls) == 122 and set(calls.values()) == {1}
         assert statements and all(sql.lstrip().startswith("SELECT") for sql in statements)
         assert snapshot(database) == before
 

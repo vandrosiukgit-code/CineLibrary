@@ -1,17 +1,23 @@
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
+from time import monotonic, sleep
 from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.api.routes import movie_librarian
+from app.clients.replicate_gemini import ReplicateAPIError, ReplicateConfigurationError
 from app.main import create_app
 from app.repositories.movie_dna import MovieDNARepository
 from app.repositories.movielens import MovieLensIndex
 from app.schemas.movie_research import MovieIdentification, MovieLibrarianResult
+from app.schemas.recommendations import StructuredRecommendationRequest
 from app.services import movie_dna as movie_dna_service
 from app.services.movie_dna import MovieDNAService
+from app.services.recommendation_scoring import strict_rejection, tmdb_genre_ids
 
 
 TARGET = 335984
@@ -205,6 +211,468 @@ def test_original_takes_priority_when_index_later_contains_target(movie_dna):
     assert result["source"] == "original"
     assert result["tags"][0]["relevance"] == 0.9
     brain.generate_text.assert_called_once()
+
+
+@pytest.mark.parametrize("personal,dna", [(True, True), (True, False), (False, True), (False, False)])
+def test_recommendation_profiles_are_independent(movie_dna, monkeypatch, personal, dna):
+    client, brain, tmdb, _, _ = movie_dna
+    brain.generate_json.return_value = {"movies": [{
+        "title": "Arrival", "releaseYear": 2016, "relevance": 90,
+        "reason": "Фантастика с необычным сюжетом подходит под запрос.",
+    }]}
+    identification = MovieIdentification(
+        inputText="Arrival (2016)", status="identified", confidence=1, tmdbId=ORIGINAL,
+        originalTitle="Arrival", releaseYear=2016, reason="test", candidates=[],
+    )
+    result = MovieLibrarianResult(
+        inputText="Arrival (2016)", status="already_exists", identification=identification,
+        movie=None, existingMovieId=2, sources=[], issues=[],
+    )
+    monkeypatch.setattr(movie_librarian.MovieLibrarian, "research_movies", Mock(return_value=[result]))
+    references = [
+        {"tmdbId": ORIGINAL, "mediaType": "movie", "relation": "similar", "note": "Спокойный темп"},
+        {"tmdbId": ORIGINAL, "mediaType": "tv", "relation": "avoid", "note": "Без затянутого финала"},
+    ]
+
+    response = client.post("/api/agents/movie-recommender/recommend", json={
+        "count": 1,
+        "answers": [{"cardId": "wish", "title": "Пожелание", "values": ["Фантастика"]}],
+        "references": references,
+        "usePersonalPreferences": personal,
+        "useLibraryDnaProfile": dna,
+    })
+
+    assert response.status_code == 200, response.text
+    assert response.json()["movies"] == []
+    tmdb.get_movie_candidate.assert_not_called()
+    brain.generate_json.assert_called_once()
+    _, payload = brain.generate_json.call_args.args
+    profile = payload["tasteProfile"]
+    assert response.json()["tasteProfile"] == profile
+    assert ("movieEvidence" in profile) is personal
+    assert ("movieDNASignals" in profile) is dna
+    if personal:
+        assert profile["movieEvidence"]
+    if not personal:
+        assert set(profile) == ({"movieDNASignals"} if dna else set())
+    if dna:
+        signals = profile["movieDNASignals"]
+        assert signals["viewingContext"] == [{"name": "mood", "movies": 1, "averageRelevance": 0.9}]
+        if personal:
+            assert signals["associatedWithHigherRatings"]
+        else:
+            assert set(signals) == {"viewingContext"}
+    assert payload["wishCriteria"]["0-0"]["value"] == "Фантастика"
+    assert payload["requestMovieDNA"]["seek"] == [{"feature": "mood", "weight": 0.9}]
+    assert payload["requestMovieDNA"]["avoid"] == []
+    assert payload["currentRequest"]["references"] == references
+    tmdb.search_movie.side_effect = None
+    tmdb.search_movie.return_value = [
+        {"tmdbId": ORIGINAL, "title": "Arrival", "originalTitle": "Arrival", "releaseYear": 2016},
+    ]
+    response = client.post("/api/agents/movie-recommender/recommend", json={
+        "limit": 1, "wish": "Фантастика", "references": references[:1],
+        "usePersonalPreferences": personal, "useLibraryDnaProfile": dna,
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["shortfallReasons"] == ["Уже просмотрено — 1"]
+    _, structured = brain.generate_json.call_args.args
+    assert {key: value for key, value in structured["tasteProfile"].items() if key != "generatedAt"} == {
+        key: value for key, value in profile.items() if key != "generatedAt"
+    }
+    assert structured["requestMovieDNA"]["seek"] == [{"feature": "mood", "weight": 0.9}]
+
+
+def test_recommendation_profile_availability_uses_only_local_data(movie_dna, tmp_path):
+    client, brain, tmdb, make_brain, _ = movie_dna
+    url = "/api/agents/movie-recommender/profile-availability"
+    assert client.get(url).json() == {"personalPreferences": True, "libraryDnaProfile": True}
+    with TestClient(create_app(tmp_path / "empty.db")) as empty:
+        assert empty.get(url).json() == {"personalPreferences": False, "libraryDnaProfile": False}
+    make_brain.assert_not_called()
+    assert not brain.mock_calls
+    assert not tmdb.mock_calls
+
+
+RECOMMENDER = "/api/agents/movie-recommender"
+
+
+def mock_recommendation_dictionaries(tmdb):
+    tmdb.get_genres.side_effect = lambda media_type: {
+        "movie": {"genres": [{"id": 18, "name": "Драма"}, {"id": 878, "name": "Фантастика"},
+                             {"id": 99, "name": "Документальный"}, {"id": 27, "name": "Ужасы"},
+                             {"id": 35, "name": "Комедия"}]},
+        "tv": {"genres": [{"id": 18, "name": "Драма"}, {"id": 10765, "name": "НФ и фэнтези"},
+                          {"id": 99, "name": "Документальный"}, {"id": 35, "name": "Комедия"}]},
+    }[media_type]
+    tmdb.get_countries.return_value = [{"iso_3166_1": "US", "native_name": "Соединённые Штаты"}]
+    tmdb.get_languages.return_value = [{"iso_639_1": "en", "name": "English"}]
+    tmdb.get_certifications.side_effect = lambda media_type: {"certifications": {"US": [
+        {"certification": "PG-13" if media_type == "movie" else "TV-14"},
+    ]}}
+
+
+def recommendation_metadata(title, year, tmdb_id, media_type="movie", genres=(18, 878)):
+    return {
+        "id": tmdb_id,
+        **({"title": title, "original_title": title, "release_date": f"{year}-01-01"} if media_type == "movie"
+           else {"name": title, "original_name": title, "first_air_date": f"{year}-01-01"}),
+        "genres": [{"id": genre_id, "name": f"Жанр {genre_id}"} for genre_id in genres],
+        "production_countries": [{"iso_3166_1": "US"}],
+        "original_language": "en",
+        "vote_count": 5, "vote_average": 7.0,
+        "release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [{"certification": "PG-13"}]}]},
+        "content_ratings": {"results": [{"iso_3166_1": "US", "rating": "TV-14"}]},
+        "credits": {"cast": [], "crew": []},
+    }
+
+
+def wait_recommendation_job(client, job):
+    deadline = monotonic() + 3
+    while job["status"] in {"pending", "running"} and monotonic() < deadline:
+        sleep(0.01)
+        job = client.get(f'{RECOMMENDER}/recommend/jobs/{job["jobId"]}').json()
+    return job
+
+
+def test_strict_filters_require_confirmed_metadata_and_all_required_genres():
+    request = StructuredRecommendationRequest.model_validate({
+        "genres": {"required": [18, 878], "excluded": [27]},
+        "constraints": {"category": "movie", "yearFrom": 2020, "yearTo": 2020, "country": "US",
+                        "originalLanguage": "en", "ageRating": {"country": "US", "rating": "PG-13"},
+                        "minTmdbRating": 7},
+    })
+    valid = recommendation_metadata("Film", 2020, 100)
+    assert strict_rejection(request, "movie", 2020, tmdb_genre_ids(valid), valid) is None
+    for changes, year, expected in [
+        ({"genres": []}, 2020, "TMDB не подтвердил жанры"),
+        ({"genres": [{"id": 18}]}, 2020, "Не подошли обязательные или исключённые жанры"),
+        ({}, None, "TMDB не подтвердил год выпуска"),
+        ({}, 2019, "Год выпуска за пределами диапазона"),
+        ({"origin_country": ["US"], "production_countries": None}, 2020, "TMDB не подтвердил страну производства"),
+        ({"production_countries": [{"iso_3166_1": "FR"}]}, 2020, "Не подошла страна производства"),
+        ({"original_language": None}, 2020, "TMDB не подтвердил оригинальный язык"),
+        ({"original_language": "fr"}, 2020, "Не подошёл оригинальный язык"),
+        ({"release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [{"certification": None}]}]}},
+         2020, "TMDB не подтвердил возрастной рейтинг для указанной страны"),
+        ({"release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [{"certification": "R"}]}]}},
+         2020, "Не подошёл возрастной рейтинг"),
+        ({"vote_count": 0}, 2020, "TMDB не подтвердил пользовательский рейтинг"),
+        ({"vote_average": 6.5}, 2020, "Пользовательский рейтинг TMDB ниже порога"),
+    ]:
+        detail = {**valid, **changes}
+        assert strict_rejection(request, "movie", year, tmdb_genre_ids(detail), detail) == expected
+    assert strict_rejection(StructuredRecommendationRequest(wish="Комедия"), "tv", None, None, {}) is None
+
+
+def test_structured_recommendation_validates_before_starting(movie_dna):
+    client, brain, tmdb, make_brain, _ = movie_dna
+    mock_recommendation_dictionaries(tmdb)
+    assert client.get(f"{RECOMMENDER}/constraint-options").json() == {
+        "countries": {"US": "Соединённые Штаты"},
+        "languages": {"en": "English"},
+        "certifications": {"US": ["PG-13", "TV-14"]},
+        "certificationsByType": {"movie": {"US": ["PG-13"]}, "tv": {"US": ["TV-14"]}},
+    }
+    reference = {"mediaType": "movie", "tmdbId": ORIGINAL, "relation": "similar"}
+    invalid_requests = [
+        {"wish": " ", "usePersonalPreferences": False, "useLibraryDnaProfile": False,
+         "constraints": {"allowPreviouslyWatched": True}},
+        {"limit": 11}, {"limit": "5"},
+        {"constraints": {"yearFrom": 2021, "yearTo": 2020}},
+        {"constraints": {"yearFrom": "2000"}},
+        {"constraints": {"yearTo": 2201}},
+        {"constraints": {"minTmdbRating": -1}},
+        {"constraints": {"minTmdbRating": 10.5}},
+        {"constraints": {"minTmdbRating": "6"}},
+        {"constraints": {"maxRuntimeMinutes": 120}},
+        {"constraints": {"availability": "available"}},
+        {"constraints": {"country": "ZZ"}},
+        {"constraints": {"originalLanguage": "ru"}},
+        {"constraints": {"ageRating": {"country": "US", "rating": "16+"}}},
+        {"constraints": {"category": "tv", "ageRating": {"country": "US", "rating": "PG-13"}}},
+        {"constraints": {"category": "doc"}, "genres": {"excluded": [99]}},
+        {"genres": {"required": [18], "excluded": [18]}},
+        {"genres": {"preferred": [99999]}},
+        {"constraints": {"category": "movie"}, "genres": {"required": [10765]}},
+        {"genres": {"required": [10765, 878]}},
+        {"references": [reference, reference]},
+        {"references": [{**reference, "tmdbId": 438631}]},
+        {"references": [{**reference, "tmdbId": 99999}]},
+        {"references": [{**reference, "mediaType": "tv"}]},
+        {"references": [{"tmdbId": ORIGINAL, "relation": "similar"}]},
+    ]
+    for path in ("/recommend", "/recommend/jobs"):
+        for payload in invalid_requests:
+            response = client.post(RECOMMENDER + path, json=payload)
+            assert response.status_code == 422, (payload, response.text)
+    make_brain.assert_not_called()
+    brain.generate_json.assert_not_called()
+    tmdb.get_countries.assert_called_once()
+
+
+def test_structured_recommendation_applies_repeat_option_in_both_routes(movie_dna, monkeypatch):
+    client, brain, tmdb, _, _ = movie_dna
+    mock_recommendation_dictionaries(tmdb)
+    assert client.patch("/api/movies/3/user-data", json={"personalRating": 4}).status_code == 200
+    candidates = [("Arrival", 2016, ORIGINAL, 2), ("Dune", 2021, 438631, 3)]
+    brain.generate_json.return_value = {"movies": [
+        {"title": title, "releaseYear": year, "relevance": 90, "reason": "Подходит под пожелание."}
+        for title, year, _, _ in candidates
+    ]}
+    researched = {}
+    for title, year, tmdb_id, local_id in candidates:
+        movie_input = f"{title} ({year})"
+        researched[movie_input] = MovieLibrarianResult(
+            inputText=movie_input, status="already_exists", movie=None, existingMovieId=local_id,
+            sources=[], issues=[], identification=MovieIdentification(
+                inputText=movie_input, status="identified", confidence=1, tmdbId=tmdb_id,
+                originalTitle=title, releaseYear=year, reason="test", candidates=[],
+            ),
+        )
+    monkeypatch.setattr(movie_librarian.MovieLibrarian, "research_movies",
+                        lambda _, inputs: [researched[item] for item in inputs])
+    tmdb.get_movie_candidate.side_effect = lambda tmdb_id, **_: next(
+        {"tmdbId": identifier, "title": title, "originalTitle": title, "releaseYear": year}
+        for title, year, identifier, _ in candidates if identifier == tmdb_id
+    )
+    tmdb.get_movie_credits.return_value = {"cast": [], "crew": []}
+    tmdb.search_movie.side_effect = lambda title, year, **_: [
+        {"tmdbId": tmdb_id, "title": name, "originalTitle": name, "releaseYear": release_year}
+        for name, release_year, tmdb_id, _local_id in candidates if name == title and release_year == year
+    ]
+    metadata = {
+        tmdb_id: {**recommendation_metadata(title, year, tmdb_id), "vote_average": 0}
+        for title, year, tmdb_id, _ in candidates
+    }
+    tmdb.get_movie_bundle.side_effect = lambda tmdb_id: {"english": metadata[tmdb_id], "localized": metadata[tmdb_id]}
+    payload = {
+        "wish": " Фантастика ", "limit": 2, "useLibraryDnaProfile": False,
+        "references": [{"mediaType": "movie", "tmdbId": ORIGINAL, "relation": "similar", "note": "Атмосфера"}],
+        "genres": {"required": [18], "preferred": [878]},
+        "constraints": {"category": "movie", "yearFrom": 1888, "yearTo": 2200,
+                        "country": "US", "originalLanguage": "en",
+                        "ageRating": {"country": "US", "rating": "PG-13"}, "minTmdbRating": 0},
+    }
+    response = client.post(f"{RECOMMENDER}/recommend", json=payload)
+    assert response.status_code == 200, response.text
+    assert [movie["tmdbId"] for movie in response.json()["movies"]] == [438631]
+    assert response.json()["shortfallReasons"] == ["Уже просмотрено — 1"]
+    _, sent = brain.generate_json.call_args.args
+    assert sent["currentRequest"]["genres"] == {"required": [18], "preferred": [878], "excluded": []}
+    assert sent["currentRequest"]["constraints"]["minTmdbRating"] == 0
+    assert sent["currentRequest"]["wish"] == "Фантастика"
+    assert sent["referenceWorks"][0]["title"] == "Прибытие"
+    assert {criterion["value"] for criterion in sent["wishCriteria"].values()} >= {
+        "Обязательно: Драма", "Желательно: Фантастика", "Возрастной рейтинг: US · PG-13",
+    }
+
+    payload["constraints"]["allowPreviouslyWatched"] = True
+    started = client.post(f"{RECOMMENDER}/recommend/jobs", json=payload)
+    assert started.status_code == 202, started.text
+    job = wait_recommendation_job(client, started.json())
+    assert job["status"] == "completed", job
+    assert {movie["tmdbId"] for movie in job["result"]["movies"]} == {ORIGINAL, 438631}
+    _, sent = brain.generate_json.call_args.args
+    assert sent["currentRequest"]["constraints"]["allowPreviouslyWatched"] is True
+    assert "doNotRecommend" not in sent["tasteProfile"]
+    tmdb.get_countries.assert_called_once()
+
+    legacy = client.post(f"{RECOMMENDER}/recommend", json={
+        "count": 2,
+        "answers": [{"cardId": "constraints", "title": "Ограничения",
+                     "values": ["Год выпуска от: 2000", "Продолжительность до: 90 минут", "Наличие на диске: да"]}],
+    })
+    assert legacy.status_code == 200, legacy.text
+    _, sent = brain.generate_json.call_args.args
+    assert sent["currentRequest"]["answers"][0]["values"] == ["Год выпуска от: 2000"]
+
+
+def test_structured_recommendation_ranks_verified_movies_and_series_and_reports_shortfall(movie_dna, monkeypatch):
+    client, brain, tmdb, _, _ = movie_dna
+    mock_recommendation_dictionaries(tmdb)
+    titles = [
+        ("movie", "Dune", 438631), ("tv", "Northern Series", 438631),
+        ("movie", "Missing Votes", 1024), ("movie", "Forbidden Genre", 1025),
+        ("tv", "Ambiguous", 1026),
+    ]
+    brain.generate_json.return_value = {"movies": [
+        {"mediaType": kind, "title": title, "releaseYear": 2021, "relevance": 70,
+         "reason": "Подходит под тему запроса.",
+         "wishMatches": {"1-0": [{"label": "Проверка обязательного жанра", "score": 0}]}}
+        for kind, title, _ in titles
+    ]}
+    for media_type, search in [("movie", tmdb.search_movie), ("tv", tmdb.search_tv)]:
+        def search_candidates(title, year, *, language, media_type=media_type):
+            assert language == "en-US"
+            matches = [
+                {"tmdbId": tmdb_id, "title": name, "originalTitle": name, "releaseYear": year}
+                for kind, name, tmdb_id in titles if kind == media_type and name == title
+            ]
+            return matches + ([{**matches[0], "tmdbId": 1027}] if title == "Ambiguous" else [])
+        search.side_effect = search_candidates
+    metadata = {
+        tmdb_id: recommendation_metadata(title, 2021, tmdb_id, genres=genres)
+        for (_kind, title, tmdb_id), genres in zip(
+            (item for item in titles if item[0] == "movie"), [(18, 99), (18, 99), (18, 99, 27)],
+        )
+    }
+    metadata[1024].update(vote_count=0, vote_average=9)
+    tmdb.get_movie_bundle.side_effect = lambda tmdb_id: {"english": metadata[tmdb_id], "localized": metadata[tmdb_id]}
+    tmdb.get_tv_recommendation_details.return_value = recommendation_metadata(
+        "Northern Series", 2021, 438631, "tv", (18, 35, 99),
+    )
+
+    request = {
+        "wish": "Про север.", "limit": 6, "usePersonalPreferences": False, "useLibraryDnaProfile": False,
+        "genres": {"required": [18], "preferred": [35], "excluded": [27]},
+        "constraints": {"category": "doc", "minTmdbRating": 0},
+    }
+    result = client.post(f"{RECOMMENDER}/recommend", json=request)
+    assert result.status_code == 200, result.text
+    movies = result.json()["movies"]
+    assert [(item["mediaType"], item["tmdbId"]) for item in movies] == [("tv", 438631), ("movie", 438631)]
+    assert movies[0]["suggestion"]["relevance"] > movies[1]["suggestion"]["relevance"]
+    assert movies[0]["breakdown"]["preferredGenreBonus"] == 3
+    assert movies[0]["work"]["title"] == "Northern Series"
+    assert movies[0]["existingMovieId"] is None and not movies[0]["canRequestDownload"]
+    assert movies[1]["existingMovieId"] == 3
+    refused = client.post(f'{RECOMMENDER}/sessions/{result.json()["sessionId"]}/promote', json={
+        "recommendationId": movies[0]["id"],
+    })
+    assert refused.status_code == 409
+    assert result.json()["shortfallReasons"] == [
+        "Модель предложила меньше вариантов — 1", "TMDB не подтвердил пользовательский рейтинг — 1",
+        "Не подошли обязательные или исключённые жанры — 1", "Название или год не подтверждены однозначно в TMDB — 1",
+    ]
+    brain.generate_json.assert_called_once()
+    brain.next_action.assert_not_called()
+    assert brain.generate_json.call_args.args[1]["allowedMediaTypes"] == ["movie", "tv"]
+    lookup = client.app.state.movie_repository.find_by_tmdb_id
+
+    def on_disk(tmdb_id, **kwargs):
+        movie = lookup(tmdb_id, **kwargs)
+        return {**movie, "availability": "available"} if movie and tmdb_id == 438631 else movie
+
+    monkeypatch.setattr(client.app.state.movie_repository, "find_by_tmdb_id", on_disk)
+    changed = client.post(f"{RECOMMENDER}/recommend", json=request).json()["movies"]
+    assert [(item["mediaType"], item["suggestion"]["relevance"]) for item in changed] == [
+        (item["mediaType"], item["suggestion"]["relevance"]) for item in movies
+    ]
+    assert not changed[1]["canRequestDownload"]
+    assert client.patch("/api/movies/3/user-data", json={"watched": True}).status_code == 200
+    watched = client.post(f"{RECOMMENDER}/recommend", json=request).json()
+    assert [item["mediaType"] for item in watched["movies"]] == ["tv"]
+    assert "Уже просмотрено — 1" in watched["shortfallReasons"]
+
+    started = client.post(f"{RECOMMENDER}/recommend/jobs", json={
+        "limit": 5, "constraints": {"category": "tv", "ageRating": {"country": "US", "rating": "TV-14"}},
+    })
+    assert started.status_code == 202, started.text
+    job = wait_recommendation_job(client, started.json())
+    assert job["status"] == "completed", job
+    assert [item["mediaType"] for item in job["result"]["movies"]] == ["tv"]
+    assert brain.generate_json.call_args.args[1]["allowedMediaTypes"] == ["tv"]
+
+
+def test_recommendation_job_keys_reuse_requests_and_allow_explicit_retry(movie_dna):
+    client, brain, _, make_brain, _ = movie_dna
+    path = f"{RECOMMENDER}/recommend/jobs"
+    started = Event()
+    release = Event()
+
+    def complete(*_args, **_kwargs):
+        started.set()
+        assert release.wait(3)
+        return {"movies": []}
+
+    brain.generate_json.side_effect = complete
+    payload = {"wish": "Тихий детектив"}
+    headers = {"Idempotency-Key": "attempt-1"}
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(client.post, path, json=payload, headers=headers) for _ in range(2)]
+            first, duplicate = [request.result(timeout=3) for request in requests]
+        assert first.status_code == duplicate.status_code == 202
+        assert first.json()["jobId"] == duplicate.json()["jobId"]
+        assert started.wait(2)
+        assert client.post(path, json={"wish": "Другой запрос"}, headers=headers).status_code == 409
+        legacy_keyless = client.post(path, json=payload)
+        assert legacy_keyless.json()["jobId"] == first.json()["jobId"]
+    finally:
+        release.set()
+    assert wait_recommendation_job(client, first.json())["status"] == "completed"
+    make_brain.side_effect = ReplicateConfigurationError("Клиент временно недоступен")
+    assert client.post(path, json=payload, headers=headers).json()["jobId"] == first.json()["jobId"]
+    make_brain.side_effect = None
+    brain.generate_json.assert_called_once()
+
+    brain.generate_json.side_effect = ReplicateAPIError("Ошибка тестовой модели")
+    failed_headers = {"Idempotency-Key": "attempt-2"}
+    failed = client.post(path, json=payload, headers=failed_headers)
+    assert wait_recommendation_job(client, failed.json())["status"] == "failed"
+    assert client.post(path, json=payload, headers=failed_headers).json()["status"] == "failed"
+    assert brain.generate_json.call_count == 2
+
+    brain.generate_json.side_effect = None
+    brain.generate_json.return_value = {"movies": []}
+    retried = client.post(path, json=payload, headers={"Idempotency-Key": "attempt-3"})
+    assert retried.json()["jobId"] != failed.json()["jobId"]
+    assert wait_recommendation_job(client, retried.json())["status"] == "completed"
+    assert brain.generate_json.call_count == 3
+
+
+def test_structured_job_keeps_valid_candidates_from_partially_invalid_gemini_response(movie_dna):
+    client, brain, tmdb, _, _ = movie_dna
+    tmdb.search_movie.side_effect = None
+    tmdb.search_movie.return_value = [
+        {"tmdbId": 438631, "title": "Dune", "originalTitle": "Dune", "releaseYear": 2021},
+    ]
+    metadata = recommendation_metadata("Dune", 2021, 438631)
+    tmdb.get_movie_bundle.return_value = {"english": metadata, "localized": metadata}
+    brain.generate_json.return_value = {
+        "movies": [
+            {
+                "title": "Dune", "release_year": 2021, "relevance": 81.5,
+                "reason": "Похоже на ваш запрос. " * 20, "wishMatches": {"0-0": None},
+                "extraField": True,
+            },
+            {"title": "Missing score", "reason": "Неполная рекомендация"},
+            None,
+        ],
+        "featureLabels": "Некорректные необязательные подписи",
+        "comment": "Служебный комментарий",
+    }
+
+    started = client.post(f"{RECOMMENDER}/recommend/jobs", json={
+        "wish": "Фантастика", "limit": 4, "constraints": {"category": "movie"},
+    })
+    assert started.status_code == 202, started.text
+    job = wait_recommendation_job(client, started.json())
+    assert job["status"] == "completed", job
+    result = job["result"]
+    assert [movie["tmdbId"] for movie in result["movies"]] == [438631]
+    suggestion = result["movies"][0]["suggestion"]
+    assert suggestion["relevance"] == 82 and len(suggestion["reason"]) <= 240
+    assert result["shortfallReasons"] == [
+        "Модель предложила меньше вариантов — 1",
+        "В ответе Gemini были некорректные записи — 2",
+    ]
+    brain.generate_json.assert_called_once()
+    assert "wishMatches" not in brain.generate_json.call_args.args[0]
+    tmdb.search_movie.assert_called_once()
+
+
+def test_structured_job_reports_missing_list_without_retrying_gemini(movie_dna):
+    client, brain, tmdb, _, _ = movie_dna
+    brain.generate_json.return_value = {"movies": None}
+    started = client.post(f"{RECOMMENDER}/recommend/jobs", json={"wish": "Фантастика"})
+    assert started.status_code == 202, started.text
+    job = wait_recommendation_job(client, started.json())
+    assert job["status"] == "failed"
+    assert job["error"] == "Gemini вернул ответ без списка произведений."
+    brain.generate_json.assert_called_once()
+    tmdb.search_movie.assert_not_called()
 
 
 def test_insufficient_donors_are_cached_without_fabricating_tags(movie_dna):

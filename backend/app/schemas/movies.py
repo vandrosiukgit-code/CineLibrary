@@ -5,7 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.schemas.movie_research import MovieCardDraft, MovieSourceDraft
 
 
-AvailabilityStatus = Literal["available", "downloading", "missing"]
+AvailabilityStatus = Literal["available", "downloading", "interrupted", "missing"]
 
 
 class GenreRead(BaseModel):
@@ -144,7 +144,7 @@ class MovieDraftImportRequest(BaseModel):
     )
     comment: str = Field(default="", max_length=4000)
     in_wishlist: bool = Field(default=False, alias="inWishlist")
-    availability: AvailabilityStatus = "missing"
+    availability: Literal["available", "downloading", "missing"] = "missing"
 
 
 class MovieRead(BaseModel):

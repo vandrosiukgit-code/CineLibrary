@@ -1,4 +1,7 @@
-from fastapi import APIRouter, HTTPException, Request
+from hashlib import sha256
+from typing import Annotated
+
+from fastapi import APIRouter, Header, HTTPException, Request
 
 from app.agents.movie_librarian import MovieLibrarian
 from app.agents.movie_recommender import (
@@ -11,6 +14,7 @@ from app.clients.replicate_gemini import (
     ReplicateGeminiClient,
 )
 from app.clients.tmdb import TMDBAPIError, TMDBClient, TMDBConfigurationError
+from app.repositories.movies import tmdb_source_types
 from app.repositories.recommendation_sessions import (
     RecommendationSessionNotFoundError,
 )
@@ -19,12 +23,14 @@ from app.schemas.recommendations import (
     PromoteRecommendationResponse,
     PromoteRecommendationsRequest,
     PromoteRecommendationsResponse,
-    RecommendationRequest,
+    RecommendationProfileAvailability,
+    RecommendationPayload,
+    StructuredRecommendationRequest,
     RecommendationResponse,
     RecommendationJobRead,
 )
 from app.services.movie_dna import MovieDNAService
-from app.services.recommendation_jobs import RecommendationJobNotFoundError
+from app.services.recommendation_jobs import RecommendationJobConflictError, RecommendationJobNotFoundError
 from app.services.recommendation_promotion import (
     RecommendationPromotionError,
     RecommendationPromotionService,
@@ -40,15 +46,103 @@ from app.services.movie_download import MovieDownloadService, PartialMovieDownlo
 router = APIRouter(prefix="/api/agents/movie-recommender", tags=["agents"])
 
 
+@router.get("/profile-availability", response_model=RecommendationProfileAvailability)
+def profile_availability(request: Request):
+    movies = request.app.state.movie_repository
+    builder = TasteProfileBuilder(movies, movie_dna=MovieDNAService.from_database(movies.database))
+    return RecommendationProfileAvailability(**builder.availability())
+
+
+@router.get("/constraint-options")
+def constraint_options(request: Request):
+    try:
+        return request.app.state.filmography.get_constraint_options()
+    except TMDBConfigurationError as error:
+        raise HTTPException(503, "Для справочников требуется доступ к TMDB") from error
+    except TMDBAPIError as error:
+        raise HTTPException(502, "Не удалось загрузить справочники TMDB") from error
+
+
+def validate_request(
+    payload: RecommendationPayload, request: Request,
+) -> tuple[dict[int, str], list[dict[str, str | int]], set[str]]:
+    if not isinstance(payload, StructuredRecommendationRequest):
+        return {}, [], {"movie"}
+
+    constraints = payload.constraints
+    possible_types = {constraints.category} if constraints.category in ("movie", "tv") else {"movie", "tv"}
+
+    movies = request.app.state.movie_repository
+    reference_works: list[dict[str, str | int]] = []
+    for reference in payload.references:
+        movie = movies.find_by_tmdb_id(reference.tmdb_id)
+        if not movie or not movie["in_library"] or not movie["user_data"]["watched"]:
+            raise HTTPException(422, "Ориентир должен быть просмотрен в личной библиотеке")
+        if tmdb_source_types(movie) != {reference.media_type}:
+            raise HTTPException(422, "Тип ориентира не совпадает с подтверждённым типом TMDB")
+        reference_works.append({
+            "mediaType": reference.media_type,
+            "tmdbId": reference.tmdb_id,
+            "title": movie["title"],
+            "originalTitle": movie["original_title"],
+            "year": movie["release_year"],
+        })
+
+    genres = payload.genres
+    selected_ids = set(genres.required + genres.preferred + genres.excluded)
+    genre_names: dict[int, str] = {}
+    filmography = request.app.state.filmography
+    if selected_ids:
+        movie_genres = {item["id"]: item["name"] for item in filmography.get_genres("movie")}
+        tv_genres = {item["id"]: item["name"] for item in filmography.get_genres("tv")}
+        genre_names = {genre_id: name for genre_id, name in (tv_genres | movie_genres).items()
+                       if genre_id in selected_ids}
+        if selected_ids - genre_names.keys():
+            raise HTTPException(422, "В запросе есть жанр, отсутствующий в справочнике TMDB")
+        available = {"movie": movie_genres, "tv": tv_genres}
+        possible_types = {
+            media_type for media_type in possible_types
+            if set(genres.required).issubset(available[media_type])
+        }
+        if (constraints.category == "doc" and 99 in genres.excluded
+                or constraints.category == "movie" and 99 in genres.required
+                or not possible_types):
+            raise HTTPException(422, "Обязательные жанры несовместимы с выбранной категорией")
+
+    if constraints.country or constraints.original_language or constraints.age_rating:
+        options = filmography.get_constraint_options()
+        if constraints.country and constraints.country not in options["countries"]:
+            raise HTTPException(422, "Страна производства отсутствует в справочнике TMDB")
+        if constraints.original_language and constraints.original_language not in options["languages"]:
+            raise HTTPException(422, "Оригинальный язык отсутствует в справочнике TMDB")
+        if constraints.age_rating:
+            rating = constraints.age_rating
+            if rating.rating not in options["certifications"].get(rating.country, []):
+                raise HTTPException(422, "Возрастной рейтинг недоступен для указанной страны")
+            possible_types = {
+                media_type for media_type in possible_types
+                if rating.rating in options["certificationsByType"][media_type].get(rating.country, [])
+            }
+            if not possible_types:
+                raise HTTPException(422, "Возрастной рейтинг несовместим с выбранной категорией или жанрами")
+
+    explicit_constraints = constraints.model_dump(exclude={"allow_previously_watched"}, exclude_none=True)
+    if not (payload.wish or payload.references or selected_ids or explicit_constraints):
+        if payload.use_personal_preferences or payload.use_library_dna_profile:
+            availability = profile_availability(request)
+            if (payload.use_personal_preferences and availability.personal_preferences
+                    or payload.use_library_dna_profile and availability.library_dna_profile):
+                return genre_names, reference_works, possible_types
+        raise HTTPException(422, "Добавьте пожелание, ориентир, жанр или ограничение")
+    return genre_names, reference_works, possible_types
+
+
 def build_promotion_service(request: Request) -> RecommendationPromotionService:
-    tmdb = TMDBClient.from_environment()
     return RecommendationPromotionService(
         movies=request.app.state.movie_repository,
         sessions=request.app.state.recommendation_sessions,
         downloads=MovieDownloadService(
             movies=request.app.state.movie_repository,
-            people=request.app.state.people_repository,
-            tmdb=tmdb,
             telegram=request.app.state.telegram_delivery,
         ),
     )
@@ -87,9 +181,12 @@ def build_recommender(
     response_model=RecommendationResponse,
     response_model_by_alias=True,
 )
-def recommend_movies(payload: RecommendationRequest, request: Request):
+def recommend_movies(payload: RecommendationPayload, request: Request):
     try:
-        return build_recommender(request).recommend(payload)
+        genre_names, reference_works, possible_types = validate_request(payload, request)
+        return build_recommender(request).recommend(
+            payload, genre_names=genre_names, reference_works=reference_works, allowed_media_types=possible_types,
+        )
     except (ReplicateConfigurationError, TMDBConfigurationError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     except (ReplicateAPIError, TMDBAPIError, MovieRecommenderOutputError) as error:
@@ -102,21 +199,42 @@ def recommend_movies(payload: RecommendationRequest, request: Request):
     response_model_by_alias=True,
     status_code=202,
 )
-def start_recommendation_job(payload: RecommendationRequest, request: Request):
+def start_recommendation_job(
+    payload: RecommendationPayload,
+    request: Request,
+    request_key: Annotated[str | None, Header(alias="Idempotency-Key", min_length=1, max_length=128)] = None,
+):
+    jobs = request.app.state.recommendation_jobs
+    fingerprint = sha256(payload.model_dump_json().encode()).hexdigest()
     try:
+        if request_key is not None:
+            existing = jobs.find_by_request_key(request_key, fingerprint)
+            if existing is not None:
+                return existing
+        genre_names, reference_works, possible_types = validate_request(payload, request)
         # Validate credentials before returning a job ID.
         ReplicateGeminiClient.from_environment()
         TMDBClient.from_environment()
     except (ReplicateConfigurationError, TMDBConfigurationError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+    except TMDBAPIError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    except RecommendationJobConflictError as error:
+        raise HTTPException(409, "Ключ запуска уже использован для других параметров") from error
 
     def run(progress, cancelled):
         return build_recommender(
             request,
             cancelled=cancelled,
-        ).recommend(payload, progress=progress, cancelled=cancelled)
+        ).recommend(
+            payload, progress=progress, cancelled=cancelled,
+            genre_names=genre_names, reference_works=reference_works, allowed_media_types=possible_types,
+        )
 
-    return request.app.state.recommendation_jobs.start(run)
+    try:
+        return jobs.start(run, fingerprint=fingerprint, request_key=request_key)
+    except RecommendationJobConflictError as error:
+        raise HTTPException(409, "Ключ запуска уже использован для других параметров") from error
 
 
 @router.get(
