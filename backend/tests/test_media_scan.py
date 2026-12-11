@@ -6,7 +6,7 @@ from time import monotonic, sleep
 from fastapi.testclient import TestClient
 import pytest
 
-from app.clients.replicate_gemini import ReplicateGeminiClient
+from app.clients.replicate import ReplicateClient
 from app.clients.tmdb import TMDBClient
 from app.core.cancellation import OperationCancelled
 from app.database import MovieDatabase, SQL_DIR
@@ -15,6 +15,7 @@ from app.repositories.movies import MovieRepository
 from app.services import media_sync
 from app.services.media_scan import scan_media
 from app.services.telegram_delivery import TelegramDeliveryError, build_movie_file_name
+from tests.media_sync_demo import MEDIA_NAME, SYNC_ROUTE, loopback_only, prepare_case
 
 
 def touch(root, relative):
@@ -126,7 +127,7 @@ def test_sync_settings_and_main_action_refresh_catalog_without_ai_for_known_id(t
         assert job["status"] == "completed", job
         assert job["result"]["matched"] == 1
         assert not job["result"]["pending"] and not job["result"]["errors"]
-        assert job["result"]["summary"]["counts"] == {"available": 4, "downloading": 1, "interrupted": 0}
+        assert job["result"]["summary"]["counts"] == {"available": 4, "downloading": 1}
         assert job["progress"] == {"phase": "done", "processed": 1, "limited": True}
         assert job["items"] == [{"name": film.name, "standard": True}]
         assert client.get(job_path, params={"after": 1}).json()["items"] == []
@@ -147,6 +148,147 @@ def wait_job(client, url):
             return job
         sleep(0.01)
     pytest.fail("Проверка не завершилась")
+
+
+@loopback_only()
+def test_multidisc_dvd_counts_once_under_parent_cl(tmp_path):
+    root = tmp_path / "films"
+    title = "Леопард - Il gattopardo (1963) [CL-000182]"
+    for number in (1, 2, 3):
+        folder = f"{title}/Disc {number}/VIDEO_TS"
+        touch(root, f"{folder}/VIDEO_TS.IFO")
+        touch(root, f"{folder}/VTS_01_1.VOB")
+    partial = root / title / "Disc 3" / "VIDEO_TS" / "VTS_01_1.VOB"
+    partial = partial.rename(partial.with_suffix(".VOB.!qB"))
+    db = MovieDatabase(tmp_path / "multidisc.db")
+    db.initialize()
+    with closing(db.connect()) as connection, connection:
+        connection.execute(
+            "INSERT INTO movies (id, title, original_title, release_year) VALUES (182, 'Леопард', 'Il gattopardo', 1963)"
+        )
+
+    with TestClient(create_app(db.path)) as client:
+        client.put(f"{SYNC_ROUTE}/settings", json={"root": str(root)}).raise_for_status()
+        for status in ("downloading", "available"):
+            started = client.post(f"{SYNC_ROUTE}/jobs")
+            assert started.status_code == 202, started.text
+            job = wait_job(client, f"{SYNC_ROUTE}/jobs/{started.json()['job_id']}")
+            assert job["status"] == "completed", job
+            assert job["items"] == [{"name": title, "standard": True}]
+            assert job["result"]["matched"] == 1
+            assert job["result"]["summary"]["counts"] == {
+                "available": int(status == "available"), "downloading": int(status == "downloading"),
+            }
+            assert not job["result"]["summary"]["uncatalogued"]
+            movies = client.get("/api/movies", params={"availability": status})
+            movies.raise_for_status()
+            assert [(movie["id"], movie["availability"], movie["inLibrary"]) for movie in movies.json()] == [
+                (182, status, False)
+            ]
+            with closing(db.connect()) as connection:
+                rows = connection.execute("SELECT movie_id, file_path, file_format, status FROM movie_files")
+                assert [tuple(row) for row in rows] == [(182, str((root / title).resolve()), "dvd", status)]
+            if status == "downloading":
+                partial.rename(partial.with_suffix(""))
+
+        excluded = root / title / "Disc 3"
+        client.put(f"{SYNC_ROUTE}/settings", json={"root": str(root), "excluded": [str(excluded)]}).raise_for_status()
+        started = client.post(f"{SYNC_ROUTE}/jobs")
+        job = wait_job(client, f"{SYNC_ROUTE}/jobs/{started.json()['job_id']}")
+        assert job["status"] == "failed" and str(excluded) in job["error"]
+        assert job["result"] is None
+        with closing(db.connect()) as connection:
+            assert [tuple(row) for row in connection.execute("SELECT movie_id, status FROM movie_files")] == [
+                (182, "available")
+            ]
+
+
+@pytest.mark.parametrize(("scope", "owners", "personal_ids"), [
+    ("personal", [1], [179]), ("shared", [None], []), ("reserved", [], []),
+])
+@loopback_only()
+def test_partial_copy_across_library_scopes(tmp_path, scope, owners, personal_ids):
+    db = prepare_case(tmp_path, scope)
+    root = tmp_path / "media"
+    scan = scan_media(root)
+    assert not scan.errors and not scan.skipped_links
+    copy, = scan.copies
+    assert (copy.path, copy.kind, copy.cl_id, copy.status) == (
+        str(root / MEDIA_NAME), "video", "CL-000179", "downloading",
+    )
+    with TestClient(create_app(db.path)) as client:
+        started = client.post(f"{SYNC_ROUTE}/jobs")
+        assert started.status_code == 202
+        job = wait_job(client, f"{SYNC_ROUTE}/jobs/{started.json()['job_id']}")
+        assert job["status"] == "completed"
+        assert job["result"] == {
+            "matched": 1, "pending": [], "errors": {},
+            "summary": {"counts": {"available": 0, "downloading": 1},
+                        "limited": False, "uncatalogued": []},
+        }
+        with closing(db.connect()) as connection:
+            assert [tuple(row) for row in connection.execute(
+                "SELECT movie_id, file_path, observation, status FROM movie_files"
+            )] == [(179, str(root / MEDIA_NAME), "copy", "downloading")]
+            assert [row[0] for row in connection.execute(
+                "SELECT library_owner_id FROM movie_user_data WHERE movie_id = 179"
+            )] == owners
+        response = client.get("/api/movies", params={"personalLibrary": "true", "availability": "downloading"})
+        response.raise_for_status()
+        assert [movie["id"] for movie in response.json()] == personal_ids
+        response = client.get("/api/movies", params={"availability": "downloading"})
+        response.raise_for_status()
+        assert [(movie["id"], movie["inLibrary"]) for movie in response.json()] == [(179, scope == "personal")]
+        if scope != "reserved":
+            card = client.get("/api/movies/179")
+            card.raise_for_status()
+            assert card.json()["availability"] == "downloading"
+
+
+@loopback_only()
+def test_ready_copies_of_reserved_movies_are_visible_on_disk(tmp_path):
+    db = prepare_case(tmp_path, "reserved")
+    root = tmp_path / "media"
+    partial = root / MEDIA_NAME
+    partial.rename(partial.with_suffix(""))
+    touch(root, "Колдовской апрель - Enchanted April (1991) [CL-000177].mkv")
+    with closing(db.connect()) as connection, connection:
+        connection.execute(
+            """INSERT INTO movies (id, title, original_title, release_year)
+               VALUES (177, 'Колдовской апрель', 'Enchanted April', 1991)"""
+        )
+    with TestClient(create_app(db.path)) as client:
+        started = client.post(f"{SYNC_ROUTE}/jobs")
+        assert started.status_code == 202
+        result = wait_job(client, f"{SYNC_ROUTE}/jobs/{started.json()['job_id']}")
+        assert result["status"] == "completed"
+        assert result["result"]["summary"]["counts"] == {"available": 2, "downloading": 0}
+        ready = client.get("/api/movies", params={"availability": "available"})
+        ready.raise_for_status()
+        assert {(movie["id"], movie["inLibrary"]) for movie in ready.json()} == {(177, False), (179, False)}
+        assert client.get("/api/movies", params={"personalLibrary": True}).json() == []
+        assert client.get("/api/movies").json() == []
+        with closing(db.connect()) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM movie_user_data").fetchone()[0] == 0
+
+        assert client.patch("/api/movies/179/user-data", json={"watched": False}).status_code == 404
+        with closing(db.connect()) as connection, connection:
+            connection.execute("INSERT INTO movie_user_data (movie_id) VALUES (177)")
+
+        for movie_id in (177, 179):
+            path = f"/api/movies/{movie_id}/user-data"
+            for _ in range(2):
+                watched = client.patch(path, json={"watched": True})
+                assert watched.status_code == 200
+                assert watched.json()["id"] == movie_id
+                assert watched.json()["availability"] == "available"
+                assert watched.json()["inLibrary"] is True
+                assert watched.json()["userData"]["watched"] is True
+
+        library = client.get("/api/movies", params={"personalLibrary": True})
+        assert {movie["id"] for movie in library.json()} == {177, 179}
+        with closing(db.connect()) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM movie_user_data").fetchone()[0] == 2
 
 
 @pytest.mark.parametrize("phase,expected", [("discovery", "cancelled"), ("saving", "cancelled"), ("done", "completed")])
@@ -248,7 +390,7 @@ def test_progress_delivers_discovered_names_in_pages(tmp_path):
         assert len(last["result"]["pending"]) == 203
 
 
-def test_summary_matches_personal_catalog_and_counts_uncatalogued_copies(tmp_path):
+def test_summary_matches_media_catalog_and_counts_uncatalogued_copies(tmp_path):
     root = tmp_path / "media"
     touch(root, "Экземпляр - Copy (2020) [CL-000004].mkv")
     touch(root, "sub/Экземпляр - Copy (2020) [CL-000004].iso")
@@ -268,10 +410,11 @@ def test_summary_matches_personal_catalog_and_counts_uncatalogued_copies(tmp_pat
         touch(root, "Экземпляр - Copy (2020) [CL-000001].mkv")
         result = client.post(route).json()
         assert result["matched"] == 4
-        assert result["summary"]["counts"] == {"available": 1, "downloading": 1, "interrupted": 1}
-        for status, count in result["summary"]["counts"].items():
-            films = client.get("/api/movies", params={"personalLibrary": True, "availability": status}).json()
-            assert len(films) == count
+        assert result["summary"]["counts"] == {"available": 2, "downloading": 1}
+        for status, ids in {"available": {1, 4}, "downloading": {2}}.items():
+            films = client.get("/api/movies", params={"availability": status}).json()
+            assert {movie["id"] for movie in films} == ids
+        assert client.get("/api/movies/3").json()["availability"] == "interrupted"
         assert result["summary"]["uncatalogued"] == [
             {"name": unknown.name, "path": f"sub/{unknown.name}", "reason": "unknown_id"},
             {"name": "Old.mkv", "path": "old/Old.mkv", "reason": "invalid_name"},
@@ -412,7 +555,7 @@ def test_optical_sync_is_repeatable_and_preserves_history(tmp_path, monkeypatch,
         pytest.fail("Синхронизация вызвала внешний API")
 
     monkeypatch.setattr(TMDBClient, "from_environment", unexpected_call)
-    monkeypatch.setattr(ReplicateGeminiClient, "from_environment", unexpected_call)
+    monkeypatch.setattr(ReplicateClient, "from_environment", unexpected_call)
     with TestClient(create_app(tmp_path / "test.db", seed_path=seed)) as client:
         db = client.app.state.movie_repository.database
         with closing(db.connect()) as connection, connection:

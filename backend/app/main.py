@@ -17,6 +17,7 @@ from app.services.recommendation_jobs import RecommendationJobManager
 from app.services.telegram_delivery import TelegramDeliveryService
 from app.services.api_credentials import APICredentialsService
 from app.services.filmography import FilmographyService
+from app.services.movie_download import MovieDownloadService
 
 
 def create_app(
@@ -49,6 +50,9 @@ def create_app(
             cancelled_message="Добавление фильмов остановлено пользователем.",
         )
         application.state.telegram_delivery = TelegramDeliveryService(database)
+        application.state.movie_downloads = MovieDownloadService(
+            movies=application.state.movie_repository, telegram=application.state.telegram_delivery,
+        )
         application.state.api_credentials = APICredentialsService(database)
         application.state.api_credentials.apply_saved_credentials()
         try:

@@ -1,10 +1,12 @@
 import logging
+import sqlite3
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, Request
 
 from app.clients.tmdb import TMDBAPIError, TMDBClient, TMDBConfigurationError
 from app.repositories.movies import (
+    DownloadAttemptConflict,
     MovieAlreadyExistsError,
     MovieRepository,
     UnknownTasteTagError,
@@ -14,6 +16,7 @@ from app.schemas.movies import (
     AvailabilityStatus,
     DownloadRequestCreate,
     DownloadRequestRead,
+    DownloadReviewRequest,
     MovieDraftImportRequest,
     MovieRead,
     MovieDownloadResult,
@@ -31,7 +34,9 @@ from app.services.telegram_delivery import (
     TelegramConfigurationError,
     TelegramDeliveryError,
 )
-from app.services.movie_download import MovieDownloadService, PartialMovieDownloadError
+from app.services.movie_download import (
+    MovieDownloadReviewRequired, MovieDownloadStorageError, PartialMovieDownloadError,
+)
 
 
 router = APIRouter(prefix="/api/movies", tags=["movies"])
@@ -106,6 +111,9 @@ def import_movie(
         movie = get_repository(request).import_draft(payload)
     except MovieAlreadyExistsError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except sqlite3.Error as error:
+        logger.warning("Movie import SQLite error: %s", getattr(error, "sqlite_errorname", type(error).__name__))
+        raise HTTPException(503, "Не удалось сохранить фильм в базе данных. Попробуйте ещё раз.") from error
     try:
         tmdb = TMDBClient.from_environment()
     except TMDBConfigurationError:
@@ -186,16 +194,42 @@ def create_download_requests_by_tmdb(
     if payload.prefer_posters and len(payload.tmdb_movie_ids) > MAX_ALBUM_FILMS:
         raise HTTPException(status_code=422, detail=f"Выберите до {MAX_ALBUM_FILMS} фильмов.")
     try:
-        return MovieDownloadService(
-            movies=request.app.state.movie_repository,
-            telegram=request.app.state.telegram_delivery,
-        ).request_movies(payload.tmdb_movie_ids, prefer_posters=payload.prefer_posters)
-    except (TMDBConfigurationError, TelegramConfigurationError) as error:
+        return request.app.state.movie_downloads.request_movies(
+            payload.tmdb_movie_ids, prefer_posters=payload.prefer_posters,
+        )
+    except (TMDBConfigurationError, TelegramConfigurationError, MovieDownloadStorageError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+    except MovieDownloadReviewRequired as error:
+        raise HTTPException(status_code=409, detail=error.detail) from error
     except PartialMovieDownloadError as error:
         detail = {"message": str(error), "deliveredTmdbIds": error.delivered_tmdb_ids} if payload.prefer_posters else str(error)
         raise HTTPException(status_code=502, detail=detail) from error
-    except (TMDBAPIError, TelegramDeliveryError) as error:
+    except TMDBAPIError as error:
+        logger.warning("Download request TMDB error: status=%s", error.status_code)
+        raise HTTPException(status_code=404 if error.status_code == 404 else 502, detail=error.user_message) from error
+    except TelegramDeliveryError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@router.post(
+    "/download-requests/{tmdb_id}/review",
+    response_model=MovieDownloadResult,
+    response_model_by_alias=True,
+)
+def review_download_request(
+    tmdb_id: Annotated[int, Path(gt=0)], payload: DownloadReviewRequest, request: Request,
+):
+    try:
+        return request.app.state.movie_downloads.review_attempt(tmdb_id, payload)
+    except MovieDownloadReviewRequired as error:
+        raise HTTPException(status_code=409, detail=error.detail) from error
+    except DownloadAttemptConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except (TMDBConfigurationError, TelegramConfigurationError, MovieDownloadStorageError) as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except TMDBAPIError as error:
+        raise HTTPException(status_code=502, detail=error.user_message) from error
+    except TelegramDeliveryError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
 
 

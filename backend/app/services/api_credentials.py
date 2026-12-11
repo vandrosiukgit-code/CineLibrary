@@ -5,7 +5,7 @@ from urllib.error import HTTPError
 from typing import Any
 
 from app.database import MovieDatabase
-from app.clients.replicate_gemini import ReplicateAPIError
+from app.clients.replicate import ReplicateAPIError
 from app.clients.tmdb import TMDBAPIError
 from app.services.external_integrations import INTEGRATIONS, Integration
 
@@ -31,8 +31,6 @@ class APICredentialsService:
         for provider in INTEGRATIONS.values():
             if row[provider.column]:
                 os.environ[provider.environment] = row[provider.column]
-        os.environ.setdefault("REPLICATE_MODEL", "google/gemini-3-flash")
-        os.environ.setdefault("GEMINI_THINKING_LEVEL", "low")
 
     def get_settings(self) -> dict[str, Any]:
         with self.database.connect() as connection:

@@ -14,7 +14,16 @@ class TMDBConfigurationError(RuntimeError):
 
 
 class TMDBAPIError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None, user_message: str | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        if user_message is None:
+            user_message = {
+                401: "TMDB отклонил доступ. Проверьте ключ TMDB в настройках.",
+                403: "TMDB отклонил доступ. Проверьте ключ TMDB в настройках.",
+                404: "Фильм не найден в TMDB. Проверьте выбранный фильм.",
+            }.get(status_code, "Не удалось получить данные из TMDB. Попробуйте ещё раз.")
+        self.user_message = user_message
 
 
 Transport = Callable[[str, dict[str, str], float], Any]
@@ -28,7 +37,7 @@ def _default_transport(
         with urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
     except HTTPError as error:
-        raise TMDBAPIError(f"TMDB API returned HTTP {error.code}") from error
+        raise TMDBAPIError(f"TMDB API returned HTTP {error.code}", status_code=error.code) from error
     except (URLError, TimeoutError, json.JSONDecodeError) as error:
         raise TMDBAPIError("TMDB API request failed") from error
 
@@ -94,7 +103,7 @@ class TMDBClient:
             f"/movie/{tmdb_id}",
             {
                 "language": "ru-RU",
-                "append_to_response": "credits,external_ids,release_dates",
+                "append_to_response": "credits,external_ids,release_dates,translations",
             },
         )
         english = self._get(f"/movie/{tmdb_id}", {"language": "en-US"})
@@ -127,9 +136,13 @@ class TMDBClient:
         return self._get(f"/certification/{media_type}/list", {})
 
     def get_filmography_work(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
-        if media_type == "movie":
-            return self.get_movie_details(tmdb_id)
-        return self._get(f"/{media_type}/{tmdb_id}", {"language": "ru-RU"})
+        if media_type != "movie":
+            return self._get(f"/{media_type}/{tmdb_id}", {"language": "ru-RU"})
+
+        movie = self._get(
+            f"/movie/{tmdb_id}", {"language": "ru-RU", "append_to_response": "translations"},
+        )
+        return {**movie, "overview": select_movie_overview(movie)}
 
     def get_tv_recommendation_details(self, tmdb_id: int) -> dict[str, Any]:
         return self._get(f"/tv/{tmdb_id}", {"language": "ru-RU", "append_to_response": "content_ratings"})
@@ -167,3 +180,25 @@ class TMDBClient:
             "releaseYear": int(year) if len(year) == 4 and year.isdecimal() else None,
             "overview": item.get("overview") or None,
         }
+
+
+def select_movie_overview(localized: dict[str, Any], english_overview: Any = None) -> str | None:
+    overview = localized.get("overview")
+    if isinstance(overview, str) and overview.strip():
+        return overview.strip()
+
+    by_language = {}
+    if isinstance(english_overview, str) and english_overview.strip():
+        by_language["en"] = english_overview.strip()
+    translations = (localized.get("translations") or {}).get("translations") or []
+    for translation in translations:
+        language = translation.get("iso_639_1")
+        text = (translation.get("data") or {}).get("overview")
+        if language and isinstance(text, str) and text.strip():
+            by_language.setdefault(language, text.strip())
+
+    preferred_languages = ("ru", "en", localized.get("original_language"))
+    return next(
+        (by_language[language] for language in preferred_languages if language in by_language),
+        next(iter(by_language.values()), None),
+    )

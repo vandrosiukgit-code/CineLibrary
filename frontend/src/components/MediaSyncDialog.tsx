@@ -149,35 +149,61 @@ export default function MediaSyncDialog({ onCatalogRefresh, onSelectStatus }: Pr
               <SyncSummary summary={summary} showCopies={showCopies} onShowCopies={setShowCopies}
                 onSelect={(status) => { onSelectStatus(status); setOpen(false) }} onDone={() => setOpen(false)} />
             ) : <div className="media-sync-settings">
-              <p>{mediaRoot || 'Папка медиатеки не подключена'}</p>
-              <button type="button" className="library-import-button" disabled={isMediaSettingsBusy} onClick={() => openMediaPicker('root')}>
-                {mediaRoot ? 'Сменить папку' : 'Подключить папку'}
-              </button>
-              {mediaRoot && (
-                <>
-                  <button type="button" disabled={isMediaSettingsBusy} onClick={() => { setMediaRoot(''); setMediaExclusions([]); setMediaSettingsMessage('') }}>Отключить папку</button>
-                  <button type="button" disabled={isMediaSettingsBusy} onClick={() => openMediaPicker('exclude')}>Добавить исключение</button>
+              <section className="media-sync-section" aria-labelledby="media-root-title">
+                <h3 id="media-root-title">Папка медиатеки</h3>
+                <div className="media-root-row">
+                  <span className="media-folder-icon" aria-hidden="true" />
+                  <div>
+                    <p className="media-sync-note">{!saved && isMediaSettingsBusy ? 'Загружаем настройки…'
+                      : mediaRoot ? (mediaRoot === saved?.root ? 'Подключена' : 'Выбрана, ожидает сохранения') : 'Не подключена'}</p>
+                    {mediaRoot && <p>{mediaRoot}</p>}
+                  </div>
+                </div>
+                <div className="media-sync-inline-actions">
+                  <button type="button" disabled={isMediaSettingsBusy} onClick={() => openMediaPicker('root')}>
+                    {mediaRoot ? 'Сменить папку' : 'Подключить папку'}
+                  </button>
+                  {mediaRoot && <button type="button" disabled={isMediaSettingsBusy}
+                    onClick={() => { setMediaRoot(''); setMediaExclusions([]); setMediaSettingsMessage('') }}>
+                    Отключить папку
+                  </button>}
+                </div>
+              </section>
+              <section className="media-sync-section" aria-labelledby="media-exclusions-title">
+                <div className="media-sync-section-heading">
+                  <h3 id="media-exclusions-title">Исключения</h3>
+                  <button type="button" disabled={!mediaRoot || isMediaSettingsBusy}
+                    aria-label="Добавить исключение" onClick={() => openMediaPicker('exclude')}>Добавить</button>
+                </div>
+                <p className="media-sync-note">Эти папки пропускаются при проверке медиатеки.</p>
+                {mediaExclusions.length > 0 ? <ul className="media-exclusions-list">
                   {mediaExclusions.map((path) => (
-                    <div className="media-folder-exclusion" key={path}>
+                    <li key={path}>
+                      <span className="media-folder-icon" aria-hidden="true" />
                       <span>{path}</span>
-                      <button type="button" disabled={isMediaSettingsBusy} aria-label={`Вернуть папку в обход: ${path}`}
-                        onClick={() => { setMediaExclusions(mediaExclusions.filter((item) => item !== path)); setMediaSettingsMessage('') }}>Убрать исключение</button>
-                    </div>
+                      <button type="button" disabled={isMediaSettingsBusy} title="Убрать исключение"
+                        aria-label={`Убрать исключение: ${path}`}
+                        onClick={() => { setMediaExclusions(mediaExclusions.filter((item) => item !== path)); setMediaSettingsMessage('') }}>×</button>
+                    </li>
                   ))}
-                </>
-              )}
-              <button type="button" disabled={!dirty || isMediaSettingsBusy}
-                onClick={() => void saveMediaSettings(mediaRoot, mediaExclusions)}>Применить настройки</button>
-              <span role="status">{mediaSettingsMessage || (dirty ? 'Примените изменения перед запуском.' : '')}</span>
-              <button type="button" className="library-import-button" disabled={!mediaRoot || !saved || dirty || isMediaSettingsBusy}
-                onClick={() => void syncMedia()}>Запустить синхронизацию</button>
+                </ul> : <p className="media-sync-note">Исключений нет.</p>}
+              </section>
+              <footer className="media-sync-footer">
+                <p className="media-sync-message" role="status">{mediaSettingsMessage || (dirty ? 'Примените изменения перед запуском.' : '')}</p>
+                <div className="configurator-actions">
+                  <button type="button" className="configurator-secondary" disabled={!dirty || isMediaSettingsBusy}
+                    onClick={() => void saveMediaSettings(mediaRoot, mediaExclusions)}>Применить настройки</button>
+                  <button type="button" className="configurator-primary" disabled={!mediaRoot || !saved || dirty || isMediaSettingsBusy}
+                    onClick={() => void syncMedia()}>Запустить синхронизацию</button>
+                </div>
+              </footer>
             </div>}
-            {mediaSyncMessage && <p role="status">{mediaSyncMessage}</p>}
+            {mediaSyncMessage && <p className="media-sync-message" role="status">{mediaSyncMessage}</p>}
         </dialog>
       )}
 
       {mediaPicker && (
-        <dialog className="media-folder-picker" aria-labelledby="media-picker-title"
+        <dialog className="settings-modal media-folder-picker" aria-labelledby="media-picker-title"
           ref={(element) => { if (element && !element.open) element.showModal() }}
           onCancel={(event) => { event.preventDefault(); if (!isMediaSettingsBusy) setMediaPicker(null) }}>
           <h2 id="media-picker-title">{mediaPicker === 'exclude' ? 'Выберите папку для исключения' : 'Выберите папку медиатеки'}</h2>
@@ -198,7 +224,7 @@ export default function MediaSyncDialog({ onCatalogRefresh, onSelectStatus }: Pr
             ))}
             {mediaFolders?.folders.length === 0 && !isMediaSettingsBusy && <p>В этой папке нет подпапок.</p>}
             {isMediaSettingsBusy && <p role="status">Открываем папку…</p>}
-            {mediaSettingsMessage && <p role="status">{mediaSettingsMessage}</p>}
+            {mediaSettingsMessage && <p className="media-sync-message" role="status">{mediaSettingsMessage}</p>}
           </div>
           <div className="configurator-actions">
             <button type="button" className="configurator-secondary" disabled={isMediaSettingsBusy}
@@ -224,7 +250,7 @@ export default function MediaSyncDialog({ onCatalogRefresh, onSelectStatus }: Pr
   </>
 }
 
-const summaryStatuses: MediaSyncStatus[] = ['available', 'downloading', 'interrupted']
+const summaryStatuses: MediaSyncStatus[] = ['available', 'downloading']
 
 function SyncSummary({ summary, showCopies, onShowCopies, onSelect, onDone }: {
   summary: MediaSyncSummary
@@ -242,7 +268,9 @@ function SyncSummary({ summary, showCopies, onShowCopies, onSelect, onDone }: {
           <span>{copy.reason === 'unknown_id' ? 'Идентификатор не найден в каталоге' : 'Имя вне стандарта'}</span>
         </li>)}
       </ul>}
-    <button type="button" className="configurator-secondary" onClick={() => onShowCopies(false)}>К сводке</button>
+    <div className="configurator-actions">
+      <button type="button" className="configurator-secondary" onClick={() => onShowCopies(false)}>К сводке</button>
+    </div>
   </>
 
   return <>
@@ -259,6 +287,8 @@ function SyncSummary({ summary, showCopies, onShowCopies, onSelect, onDone }: {
         <small>Копии</small>
       </button>
     </div>
-    <button type="button" className="configurator-primary" onClick={onDone}>Готово</button>
+    <div className="configurator-actions">
+      <button type="button" className="configurator-primary" onClick={onDone}>Готово</button>
+    </div>
   </>
 }

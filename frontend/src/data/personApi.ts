@@ -1,4 +1,4 @@
-import type { AvailabilityStatus } from './movieCatalog'
+import type { AvailabilityStatus, GenreIdentity } from './movieCatalog'
 
 const API_URL = '/api/people'
 
@@ -12,6 +12,7 @@ export interface FilmographyWork {
   voteAverage: number | null
   overview: string | null
   genres: string[]
+  genreDetails?: GenreIdentity[]
 }
 
 export interface PersonFilmographyItem extends FilmographyWork {

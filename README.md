@@ -149,8 +149,8 @@ The list endpoint supports `search`, `watched`, `inWishlist`, `availability`
 and `genre` query parameters.
 
 The recommender rebuilds an evidence-based taste profile from watched movies on
-every request, combines it with configurator answers and asks Gemini for an exact
-number of recommendations. Movie Librarian 1 resolves every recommendation and
+every request, combines it with configurator answers and asks GPT-5 Mini through
+Replicate for an exact number of recommendations. Movie Librarian 1 resolves every recommendation and
 builds full TMDB cards in a process-local temporary catalog. Temporary sessions
 expire after 24 hours. Promoting a recommendation imports it with
 `watched=false`, marks it as downloading, creates a download request and
@@ -181,7 +181,7 @@ library filters, and editing watched, wishlist and personal rating fields.
 
 ## Movie Librarian 1
 
-Movie Librarian 1 accepts a natural-language movie list. Gemini 3 Flash, accessed
+Movie Librarian 1 accepts a natural-language movie list. GPT-5 Nano, accessed
 through Replicate, identifies the exact film by requesting TMDB search tools.
 Python executes those tools, checks the local database and,
 for a new TMDB ID, builds a validated draft only from TMDB API responses. The agent
@@ -190,8 +190,6 @@ does not write drafts directly to Movie Database.
 Set both API credentials in the PowerShell window before starting the backend:
 
     $env:REPLICATE_API_TOKEN = Read-Host "Replicate API token"
-    $env:REPLICATE_MODEL = "google/gemini-3-flash"
-    $env:GEMINI_THINKING_LEVEL = "low"
     $env:TMDB_READ_ACCESS_TOKEN = Read-Host "TMDB Read Access Token"
     cd backend
     uvicorn app.main:app --reload

@@ -1,5 +1,6 @@
 import type {
   AvailabilityStatus,
+  GenreIdentity,
   MovieCredit,
   MovieRecord,
   MovieUserDataUpdate,
@@ -25,6 +26,7 @@ export interface LibraryOptions {
   genre: string
   sort: LibrarySort
   availability?: AvailabilityStatus | ''
+  personalLibrary?: boolean
 }
 
 export type TmdbGenreDictionary = Record<'movie' | 'tv', { id: number; name: string }[]>
@@ -42,6 +44,7 @@ export interface MovieView {
   year: number
   genre: string
   genres: string[]
+  genreDetails: GenreIdentity[]
   rating: number | null
   ratingSource: 'IMDb' | 'TMDB' | null
   poster: string | null
@@ -80,6 +83,9 @@ export function toMovieView(movie: MovieRecord): MovieView {
     year: movie.releaseYear,
     genre: movie.genres[0]?.displayName ?? 'Без жанра',
     genres: movie.genres.map((genre) => genre.displayName),
+    genreDetails: movie.genres.map(({ displayName, canonicalName, tmdbId }) => ({
+      name: displayName, canonicalName, tmdbId,
+    })),
     rating: movie.imdbRating ?? movie.tmdbRating,
     ratingSource: movie.imdbRating !== null ? 'IMDb' : movie.tmdbRating !== null ? 'TMDB' : null,
     poster: movie.posterUrl,
@@ -246,38 +252,81 @@ export async function requestMovieDownload(input: {
   return (await response.json()) as DownloadRequest
 }
 
+export interface DownloadReviewItem {
+  tmdbMovieId: number
+  cl: string
+  token: string
+}
+
+export type DownloadReviewDecision = 'found' | 'resend'
+
+export function hasBlockingDownloadRequest(
+  activeIds: ReadonlySet<number>, tmdbId: number, availability: AvailabilityStatus | null | undefined,
+): boolean {
+  return activeIds.has(tmdbId) && availability !== 'downloading' && availability !== 'interrupted'
+}
+
 export class DownloadDeliveryError extends Error {
   readonly deliveredTmdbIds: number[]
+  readonly reviewRequired: DownloadReviewItem[]
 
-  constructor(message: string, deliveredTmdbIds: number[]) {
+  constructor(message: string, deliveredTmdbIds: number[], reviewRequired: DownloadReviewItem[]) {
     super(message)
     this.deliveredTmdbIds = deliveredTmdbIds
+    this.reviewRequired = reviewRequired
   }
 }
+
+async function readDownloadError(response: Response): Promise<DownloadDeliveryError> {
+  const body = (await response.json().catch(() => null)) as
+    | { detail?: string | { message?: string; deliveredTmdbIds?: number[]; reviewRequired?: DownloadReviewItem[] } }
+    | null
+  const detail = body?.detail
+  const structured = typeof detail === 'object' ? detail : undefined
+  return new DownloadDeliveryError(
+    (typeof detail === 'string' ? detail : structured?.message) || 'Не удалось обработать заявку. Попробуйте ещё раз.',
+    structured?.deliveredTmdbIds ?? [],
+    structured?.reviewRequired ?? [],
+  )
+}
+
+async function sendDownloadRequest<T>(url: string, body: object): Promise<T> {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 120_000)
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+    if (!response.ok) throw await readDownloadError(response)
+    return (await response.json()) as T
+  } catch (error) {
+    if (error instanceof DownloadDeliveryError && !controller.signal.aborted) throw error
+    throw new DownloadDeliveryError(
+      'Ответ сервера не получен. Проверьте Telegram перед повтором.', [], [],
+    )
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+type DownloadResponse = { movie: MovieRecord; downloadRequest: DownloadRequest }
 
 export async function requestMoviesByTmdb(
   tmdbMovieIds: number[],
   options?: { preferPosters: boolean },
-): Promise<Array<{ movie: MovieRecord; downloadRequest: DownloadRequest }>> {
-  const response = await fetch(`${API_URL}/download-requests/by-tmdb`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tmdbMovieIds, ...options }),
+): Promise<DownloadResponse[]> {
+  return sendDownloadRequest(`${API_URL}/download-requests/by-tmdb`, { tmdbMovieIds, ...options })
+}
+
+export async function reviewDownload(
+  attempt: DownloadReviewItem, decision: DownloadReviewDecision, preferPosters = false,
+): Promise<DownloadResponse> {
+  return sendDownloadRequest(`${API_URL}/download-requests/${attempt.tmdbMovieId}/review`, {
+    token: attempt.token, decision, preferPosters,
   })
-  if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as
-      | { detail?: string | { message?: string; deliveredTmdbIds?: number[] } }
-      | null
-    const detail = body?.detail
-    throw new DownloadDeliveryError(
-      (typeof detail === 'string' ? detail : detail?.message) || 'Не удалось отправить заявку',
-      typeof detail === 'object' ? detail?.deliveredTmdbIds ?? [] : [],
-    )
-  }
-  return (await response.json()) as Array<{
-    movie: MovieRecord
-    downloadRequest: DownloadRequest
-  }>
 }
 
 export async function loadTasteTags(
@@ -307,7 +356,7 @@ export async function loadMovies(
   signal?: AbortSignal,
 ): Promise<MovieView[]> {
   const parameters = new URLSearchParams()
-  parameters.set('personalLibrary', 'true')
+  parameters.set('personalLibrary', String(options.personalLibrary ?? true))
   if (search.trim()) parameters.set('search', search.trim())
   if (filter === 'high-rated') parameters.set('personalRatingMin', '4')
   if (filter === 'rewatch') parameters.set('tagCode', 'outcome:rewatch')

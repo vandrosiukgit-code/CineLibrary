@@ -12,7 +12,7 @@ from unicodedata import normalize
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.clients.replicate_gemini import ReplicateGeminiClient
+from app.clients.replicate import ReplicateClient
 from app.clients.tmdb import TMDBClient
 from app.database import MovieDatabase
 from app.repositories.movie_dna import MovieDNARepository
@@ -61,10 +61,10 @@ def _parse_selection(output: str) -> tuple[AnalogSelection, bool]:
     except json.JSONDecodeError as error:
         # Only recover a prefix when the decoder reached EOF or a string cut off at EOF.
         if error.pos != len(text) and error.msg != "Unterminated string starting at":
-            raise MovieDNAError("Gemini вернул некорректный JSON со списком аналогов") from error
+            raise MovieDNAError("Модель вернула некорректный JSON со списком аналогов") from error
         prefix = re.match(r'^\{\s*"target_tmdb_id"\s*:\s*([0-9]+)\s*,\s*"analogs"\s*:\s*\[', text)
         if prefix is None:
-            raise MovieDNAError("Ответ Gemini оборвался до списка аналогов") from error
+            raise MovieDNAError("Ответ модели оборвался до списка аналогов") from error
         remaining = text[prefix.end():].lstrip()
         decoder = json.JSONDecoder()
         analogs = []
@@ -79,15 +79,15 @@ def _parse_selection(output: str) -> tuple[AnalogSelection, bool]:
                 break
             remaining = remaining[1:].lstrip()
         if not analogs:
-            raise MovieDNAError("Ответ Gemini оборвался до первого полного аналога") from error
+            raise MovieDNAError("Ответ модели оборвался до первого полного аналога") from error
         raw = {"target_tmdb_id": int(prefix[1]), "analogs": analogs}
         complete = False
     try:
         selection = AnalogSelection.model_validate(raw)
     except ValidationError as error:
-        raise MovieDNAError("Gemini вернул список аналогов в неверном формате") from error
+        raise MovieDNAError("Модель вернула список аналогов в неверном формате") from error
     if complete and len(selection.analogs) < 5:
-        raise MovieDNAError("Gemini вернул меньше пяти предложений")
+        raise MovieDNAError("Модель вернула меньше пяти предложений")
     return selection, complete
 
 
@@ -128,7 +128,7 @@ class MovieDNAService:
         self,
         movie: dict[str, Any],
         *,
-        create_brain: Callable[[], ReplicateGeminiClient],
+        create_brain: Callable[[], ReplicateClient],
         create_tmdb: Callable[[], TMDBClient],
     ) -> dict[str, Any]:
         tmdb_id = movie["tmdb_id"]
@@ -168,7 +168,7 @@ class MovieDNAService:
 
     @staticmethod
     def _select_analogs(
-        movie: dict[str, Any], brain: ReplicateGeminiClient
+        movie: dict[str, Any], brain: ReplicateClient
     ) -> tuple[AnalogSelection, bool]:
         output = brain.generate_text(
             ANALOGS_PROMPT,
@@ -180,9 +180,7 @@ class MovieDNAService:
                 "genres": [genre["display_name"] for genre in movie["genres"]],
                 "overview": movie["overview"][:1200],
             },
-            temperature=0,
             max_output_tokens=4096,
-            thinking_level="low",
         )
         selection, complete = _parse_selection(output)
         if selection.target_tmdb_id != movie["tmdb_id"]:

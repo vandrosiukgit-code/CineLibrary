@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from app.clients.replicate_gemini import ReplicateAPIError, ReplicateGeminiClient
+from app.clients.replicate import ReplicateAPIError, ReplicateClient
 from app.clients.tmdb import TMDBAPIError, TMDBClient
 from app.core.cancellation import OperationCancelled
 from app.repositories.movies import MovieRepository, tmdb_source_types
@@ -14,6 +15,9 @@ from app.schemas.movie_research import (
     MovieLibrarianResult,
 )
 from app.services.movie_card_builder import MovieCardBuilder, MovieCardBuilderError
+
+
+logger = logging.getLogger(__name__)
 
 
 IDENTIFICATION_PROMPT = """
@@ -54,7 +58,7 @@ class MovieLibrarian:
 
     def __init__(
         self,
-        brain: ReplicateGeminiClient,
+        brain: ReplicateClient,
         tmdb: TMDBClient,
         repository: MovieRepository,
         builder: MovieCardBuilder | None = None,
@@ -77,6 +81,8 @@ class MovieLibrarian:
                 results.append(self.research_movie(movie_input))
             except (ReplicateAPIError, TMDBAPIError, MovieLibrarianOutputError,
                     MovieCardBuilderError) as error:
+                if isinstance(error, TMDBAPIError):
+                    logger.warning("Movie research TMDB error: status=%s", error.status_code)
                 results.append(
                     MovieLibrarianResult(
                         inputText=movie_input,
@@ -85,7 +91,7 @@ class MovieLibrarian:
                         movie=None,
                         existingMovieId=None,
                         sources=[],
-                        issues=[str(error)],
+                        issues=[error.user_message if isinstance(error, TMDBAPIError) else str(error)],
                     )
                 )
         return results
@@ -151,7 +157,7 @@ class MovieLibrarian:
             arguments = command.get("arguments")
             if not isinstance(arguments, dict):
                 raise MovieLibrarianOutputError(
-                    "Gemini command arguments must be an object"
+                    "Model command arguments must be an object"
                 )
 
             if name == "submit_movie_identification":
@@ -159,25 +165,25 @@ class MovieLibrarian:
                     identification = MovieIdentification.model_validate(arguments)
                 except ValidationError as error:
                     raise MovieLibrarianOutputError(
-                        "Gemini returned an invalid identification"
+                        "Model returned an invalid identification"
                     ) from error
                 if identification.input_text != movie_input:
                     raise MovieLibrarianOutputError(
-                        "Gemini changed the original movie input"
+                        "Model changed the original movie input"
                     )
                 if any(
                     candidate.tmdb_id not in observed_tmdb_ids
                     for candidate in identification.candidates
                 ):
                     raise MovieLibrarianOutputError(
-                        "Gemini returned a candidate not observed in TMDB tools"
+                        "Model returned a candidate not observed in TMDB tools"
                     )
                 if (
                     identification.status == "identified"
                     and identification.tmdb_id not in observed_tmdb_ids
                 ):
                     raise MovieLibrarianOutputError(
-                        "Gemini selected a TMDB ID not returned by a tool"
+                        "Model selected a TMDB ID not returned by a tool"
                     )
                 return identification
 
@@ -185,9 +191,9 @@ class MovieLibrarian:
                 query = arguments.get("query")
                 year = arguments.get("year")
                 if not isinstance(query, str) or not query.strip():
-                    raise MovieLibrarianOutputError("Gemini provided an invalid query")
+                    raise MovieLibrarianOutputError("Model provided an invalid query")
                 if year is not None and not isinstance(year, int):
-                    raise MovieLibrarianOutputError("Gemini provided an invalid year")
+                    raise MovieLibrarianOutputError("Model provided an invalid year")
                 result = self.tmdb.search_movie(query, year)
                 observed_tmdb_ids.update(
                     item["tmdbId"] for item in result if item.get("tmdbId")
@@ -195,13 +201,13 @@ class MovieLibrarian:
             elif name == "get_tmdb_movie_candidate":
                 tmdb_id = arguments.get("tmdbId")
                 if not isinstance(tmdb_id, int) or tmdb_id <= 0:
-                    raise MovieLibrarianOutputError("Gemini provided an invalid TMDB ID")
+                    raise MovieLibrarianOutputError("Model provided an invalid TMDB ID")
                 result = self.tmdb.get_movie_candidate(tmdb_id)
                 if result.get("tmdbId"):
                     observed_tmdb_ids.add(result["tmdbId"])
             else:
                 raise MovieLibrarianOutputError(
-                    f"Gemini requested an unsupported action: {name}"
+                    f"Model requested an unsupported action: {name}"
                 )
 
             history.append(

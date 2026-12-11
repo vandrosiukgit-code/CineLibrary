@@ -2,13 +2,23 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.database import MovieDatabase
+from app.schemas.movie_research import MovieGenreDraft
 from app.schemas.movies import MovieDraftImportRequest
 
 
 LOCAL_LIBRARY_OWNER_ID = 1
+
+
+class DownloadAttempt(NamedTuple):
+    local_movie_id: int
+    token: str
+
+
+class DownloadAttemptConflict(RuntimeError):
+    pass
 
 
 def tmdb_source_types(movie: dict[str, Any]) -> set[str]:
@@ -43,6 +53,29 @@ class MovieRepository:
     def __init__(self, database: MovieDatabase) -> None:
         self.database = database
 
+    @staticmethod
+    def _upsert_genre(connection: sqlite3.Connection, genre: MovieGenreDraft) -> int:
+        canonical = " ".join(genre.canonical_name.split())
+        display = " ".join(genre.display_name.split())
+        if genre.tmdb_id is not None:
+            return connection.execute(
+                """
+                INSERT INTO genres (canonical_name, display_name, tmdb_id) VALUES (?, ?, ?)
+                ON CONFLICT(tmdb_id) DO UPDATE SET display_name = excluded.display_name
+                RETURNING id
+                """,
+                (canonical, display, genre.tmdb_id),
+            ).fetchone()["id"]
+
+        for row in connection.execute("SELECT id, canonical_name FROM genres WHERE tmdb_id IS NULL ORDER BY id"):
+            if " ".join(row["canonical_name"].split()).casefold() == canonical.casefold():
+                connection.execute("UPDATE genres SET display_name = ? WHERE id = ?", (display, row["id"]))
+                return row["id"]
+        return connection.execute(
+            "INSERT INTO genres (canonical_name, display_name) VALUES (?, ?) RETURNING id",
+            (canonical, display),
+        ).fetchone()["id"]
+
     def list_movies(
         self,
         *,
@@ -62,9 +95,12 @@ class MovieRepository:
         clauses: list[str] = []
         parameters: list[Any] = []
 
+        include_reserved = not personal_library and availability in {"available", "downloading"}
         if personal_library:
             clauses.append("ud.library_owner_id = ?")
             parameters.append(LOCAL_LIBRARY_OWNER_ID)
+        elif not include_reserved:
+            clauses.append("ud.movie_id IS NOT NULL")
         if search:
             clauses.append(
                 "(CASEFOLD(m.title) LIKE ? OR CASEFOLD(m.original_title) LIKE ? "
@@ -132,14 +168,14 @@ class MovieRepository:
         query = f"""
             SELECT m.id
             FROM movies m
-            JOIN movie_user_data ud ON ud.movie_id = m.id
+            LEFT JOIN movie_user_data ud ON ud.movie_id = m.id
             {where}
             ORDER BY {order_by}
         """
 
         with self.database.connect() as connection:
             rows = connection.execute(query, parameters).fetchall()
-            return [self._get_movie(connection, row["id"]) for row in rows]
+            return [self._get_movie(connection, row["id"], include_reserved=include_reserved) for row in rows]
 
     def remove_from_library(self, movie_id: int) -> bool:
         with self.database.connect() as connection:
@@ -224,6 +260,72 @@ class MovieRepository:
             ).fetchall()
             return [dict(row) for row in rows]
 
+    @staticmethod
+    def _download_attempts(connection: sqlite3.Connection, tmdb_ids: list[int]) -> dict[int, DownloadAttempt]:
+        if not tmdb_ids:
+            return {}
+        placeholders = ",".join("?" for _ in tmdb_ids)
+        rows = connection.execute(
+            f"SELECT tmdb_movie_id, local_movie_id, review_token FROM movie_download_attempts "
+            f"WHERE tmdb_movie_id IN ({placeholders})",
+            tmdb_ids,
+        )
+        return {row["tmdb_movie_id"]: DownloadAttempt(row["local_movie_id"], row["review_token"]) for row in rows}
+
+    def get_download_attempts(self, tmdb_ids: list[int]) -> dict[int, DownloadAttempt]:
+        with self.database.connect() as connection:
+            return self._download_attempts(connection, tmdb_ids)
+
+    def begin_download_attempts(
+        self, movies: dict[int, int],
+    ) -> tuple[dict[int, DownloadAttempt], dict[int, dict[str, Any]]]:
+        if not movies:
+            return {}, {}
+        with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            pending = self._download_attempts(connection, list(movies))
+            if pending:
+                return pending, {}
+            placeholders = ",".join("?" for _ in movies)
+            active = {
+                row["tmdb_movie_id"]: dict(row)
+                for row in connection.execute(
+                    f"""
+                    SELECT r.id, r.tmdb_movie_id, r.local_movie_id, r.title, r.international_title,
+                           r.file_name, r.telegram_message_id, r.status, r.requested_at
+                    FROM movie_download_requests r
+                    JOIN movies m ON m.tmdb_id = r.tmdb_movie_id
+                    WHERE r.status = 'requested' AND r.tmdb_movie_id IN ({placeholders})
+                      AND {MOVIE_AVAILABILITY_SQL} NOT IN ('downloading', 'interrupted')
+                    """,
+                    list(movies),
+                )
+            }
+            connection.executemany(
+                "INSERT INTO movie_download_attempts (tmdb_movie_id, local_movie_id, review_token) "
+                "VALUES (?, ?, lower(hex(randomblob(16))))",
+                ((tmdb_id, movie_id) for tmdb_id, movie_id in movies.items() if tmdb_id not in active),
+            )
+            return {}, active
+
+    def renew_download_attempt(self, tmdb_id: int, token: str) -> None:
+        with self.database.connect() as connection:
+            changed = connection.execute(
+                "UPDATE movie_download_attempts SET review_token = lower(hex(randomblob(16))) "
+                "WHERE tmdb_movie_id = ? AND review_token = ?",
+                (tmdb_id, token),
+            ).rowcount
+            if changed != 1:
+                raise DownloadAttemptConflict("Попытка уже обработана или изменилась. Проверьте заявку заново.")
+
+    def clear_download_attempts(self, tmdb_ids: list[int]) -> None:
+        if tmdb_ids:
+            with self.database.connect() as connection:
+                connection.executemany(
+                    "DELETE FROM movie_download_attempts WHERE tmdb_movie_id = ?",
+                    [(tmdb_id,) for tmdb_id in tmdb_ids],
+                )
+
     def create_download_request(
         self,
         *,
@@ -233,8 +335,16 @@ class MovieRepository:
         international_title: str | None = None,
         file_name: str | None = None,
         telegram_message_id: int | None = None,
+        review_token: str | None = None,
     ) -> dict[str, Any]:
         with self.database.connect() as connection:
+            if review_token is not None:
+                deleted = connection.execute(
+                    "DELETE FROM movie_download_attempts WHERE tmdb_movie_id = ? AND review_token = ?",
+                    (tmdb_movie_id, review_token),
+                ).rowcount
+                if deleted != 1:
+                    raise DownloadAttemptConflict("Попытка уже обработана или изменилась. Проверьте заявку заново.")
             connection.execute(
                 """
                 INSERT INTO movie_download_requests (
@@ -391,23 +501,12 @@ class MovieRepository:
             ).fetchone()["id"]
 
             for sort_order, genre in enumerate(movie.genres):
-                connection.execute(
-                    """
-                    INSERT INTO genres (canonical_name, display_name)
-                    VALUES (?, ?)
-                    ON CONFLICT(canonical_name)
-                    DO UPDATE SET display_name = excluded.display_name
-                    """,
-                    (genre.canonical_name, genre.display_name),
-                )
-                genre_id = connection.execute(
-                    "SELECT id FROM genres WHERE canonical_name = ?",
-                    (genre.canonical_name,),
-                ).fetchone()["id"]
+                genre_id = self._upsert_genre(connection, genre)
                 connection.execute(
                     """
                     INSERT INTO movie_genres (movie_id, genre_id, sort_order)
                     VALUES (?, ?, ?)
+                    ON CONFLICT(movie_id, genre_id) DO NOTHING
                     """,
                     (movie_id, genre_id, sort_order),
                 )
@@ -505,6 +604,16 @@ class MovieRepository:
             parameters.append(int(value) if isinstance(value, bool) else value)
 
         with self.database.connect() as connection:
+            if changes.get("watched") is True:
+                connection.execute(
+                    f"""
+                    INSERT INTO movie_user_data (movie_id)
+                    SELECT m.id FROM movies m
+                    WHERE m.id = ? AND {MOVIE_AVAILABILITY_SQL} = 'available'
+                    ON CONFLICT(movie_id) DO NOTHING
+                    """,
+                    (movie_id,),
+                )
             exists = connection.execute(
                 "SELECT 1 FROM movie_user_data WHERE movie_id = ?", (movie_id,)
             ).fetchone()
@@ -580,7 +689,7 @@ class MovieRepository:
 
         genres = connection.execute(
             """
-            SELECT g.id, g.canonical_name, g.display_name
+            SELECT g.id, g.canonical_name, g.display_name, g.tmdb_id
             FROM movie_genres mg
             JOIN genres g ON g.id = mg.genre_id
             WHERE mg.movie_id = ?

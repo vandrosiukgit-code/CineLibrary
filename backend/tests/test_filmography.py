@@ -3,7 +3,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from threading import Event
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import Mock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.clients.tmdb import TMDBAPIError, TMDBClient
@@ -50,6 +52,47 @@ def upstream_work(media_type, tmdb_id):
     }
 
 
+@pytest.mark.parametrize(
+    ("overview", "translations", "expected"),
+    [
+        (" Русский текст ", [("ru", "Перевод")], "Русский текст"),
+        ("", [("en", "English"), ("ru", "Русский перевод")], "Русский перевод"),
+        (" ", [("fr", "Français"), ("en", "English")], "English"),
+        (None, [("de", "Deutsch"), ("fr", "Français")], "Français"),
+        ("", [("fr", " "), ("de", "Deutsch")], "Deutsch"),
+        ("", [("fr", None), ("en", " ")], None),
+        (None, None, None),
+    ],
+)
+def test_movie_work_selects_one_overview_in_one_tmdb_request(
+    monkeypatch, overview, translations, expected,
+):
+    movie = upstream_work("movie", 347355)
+    movie.update(overview=overview, original_language="fr")
+    if translations is not None:
+        movie["translations"] = {"translations": [
+            {"iso_639_1": language, "data": {"overview": text}}
+            for language, text in translations
+        ]}
+    transport = Mock(return_value=movie)
+    tmdb = TMDBClient("fixture-token", transport=transport)
+    monkeypatch.setattr(TMDBClient, "from_environment", lambda: tmdb)
+    repository = Mock(spec=PeopleRepository)
+    service = FilmographyService(repository)
+
+    work = service.get_work("movie", 347355)
+    assert work["overview"] == expected
+    assert "translations" not in work
+    assert service.get_work("movie", 347355) == work
+    assert transport.call_count == 1
+    request = urlsplit(transport.call_args.args[0])
+    assert request.path == "/3/movie/347355"
+    assert parse_qs(request.query) == {
+        "language": ["ru-RU"], "append_to_response": ["translations"],
+    }
+    assert not repository.mock_calls
+
+
 def test_reference_views_do_not_write_to_sqlite(tmp_path, monkeypatch):
     database = MovieDatabase(tmp_path / "reference.db")
     database.initialize()
@@ -71,9 +114,12 @@ def test_reference_views_do_not_write_to_sqlite(tmp_path, monkeypatch):
 
     def transport(url, _headers, _timeout):
         parts = urlsplit(url)
-        assert parse_qs(parts.query) == {"language": ["ru-RU"]}
         calls[parts.path] += 1
         _, _, media_type, tmdb_id, *extra = parts.path.split("/")
+        expected_query = {"language": ["ru-RU"]}
+        if media_type == "movie":
+            expected_query["append_to_response"] = ["translations"]
+        assert parse_qs(parts.query) == expected_query
         if media_type == "genre":
             assert tmdb_id in ("movie", "tv") and extra == ["list"]
             specific = {"id": 878, "name": "Фантастика"} if tmdb_id == "movie" else {
@@ -131,6 +177,8 @@ def test_reference_views_do_not_write_to_sqlite(tmp_path, monkeypatch):
                 assert (tv["localMovieId"], tv["inLibrary"], tv["voteAverage"]) == (None, False, None)
                 assert movie["genres"] == ["Драма"] and not movie["documentary"]
                 assert tv["genres"] == ["Драма", "Документальный"] and tv["documentary"]
+                assert movie["genreDetails"] == [{"name": "Драма", "tmdbId": 18}]
+                assert [genre["tmdbId"] for genre in tv["genreDetails"]] == [18, 99]
             assert client.get(f"/api/people/{person_id}").json() == response.json()
             for item in items:
                 key = (item["mediaType"], item["tmdbMovieId"])
@@ -141,9 +189,10 @@ def test_reference_views_do_not_write_to_sqlite(tmp_path, monkeypatch):
                 work = response.json()
                 assert set(work) == {
                     "mediaType", "tmdbMovieId", "title", "originalTitle", "releaseYear",
-                    "posterUrl", "voteAverage", "overview", "genres",
+                    "posterUrl", "voteAverage", "overview", "genres", "genreDetails",
                 }
                 assert work["genres"] == ["Драма"]
+                assert work["genreDetails"] == [{"name": "Драма", "tmdbId": 18}]
                 assert client.get(url).json() == work
 
         assert len(keys) == 100

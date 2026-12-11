@@ -180,7 +180,10 @@ class FilmographyService:
                             entry["id"]: entry["name"] for entry in genres
                         }
                     names = genres_by_type[media_type]
-                    work["genres"] = [names[genre_id] for genre_id in genre_ids if genre_id in names]
+                    work["genre_details"] = [
+                        {"tmdb_id": genre_id, "name": names[genre_id]} for genre_id in genre_ids if genre_id in names
+                    ]
+                    work["genres"] = [genre["name"] for genre in work["genre_details"]]
                 documentary = (
                     99 in genre_ids
                     or any(genre.get("id") == 99 for genre in item.get("genres") or [])
@@ -207,6 +210,13 @@ class FilmographyService:
             return None
         year = date[:4] if isinstance(date, str) else ""
         poster = item.get("poster_path")
+        overview = item.get("overview")
+        if media_type == "movie" and isinstance(overview, str):
+            overview = overview.strip()
+        genres = [
+            {"name": genre["name"], "tmdb_id": genre["id"] if type(genre.get("id")) is int and genre["id"] > 0 else None}
+            for genre in item.get("genres") or [] if genre.get("name")
+        ]
         return {
             "media_type": media_type,
             "tmdb_movie_id": tmdb_id,
@@ -214,7 +224,8 @@ class FilmographyService:
             "original_title": original_title or title,
             "release_year": int(year) if len(year) == 4 and year.isdecimal() else None,
             "poster_url": f"https://image.tmdb.org/t/p/w185{poster}" if poster else None,
-            "overview": item.get("overview") or None,
-            "genres": [genre["name"] for genre in item.get("genres") or [] if genre.get("name")],
+            "overview": overview or None,
+            "genres": [genre["name"] for genre in genres],
+            "genre_details": genres,
             "vote_average": None if item.get("vote_count") == 0 else item.get("vote_average"),
         }

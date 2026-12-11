@@ -1,5 +1,8 @@
 import json
+import logging
 import os
+import sqlite3
+from contextlib import contextmanager
 from pathlib import Path as LocalPath
 from typing import Annotated
 
@@ -7,10 +10,12 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request
 from pydantic import BaseModel, Field
 
 from app.agents.movie_librarian import MovieLibrarian
-from app.clients.replicate_gemini import (
+from app.clients.replicate import (
+    MINI_MODEL,
+    NANO_MODEL,
     ReplicateAPIError,
     ReplicateConfigurationError,
-    ReplicateGeminiClient,
+    ReplicateClient,
 )
 from app.clients.tmdb import TMDBAPIError, TMDBClient, TMDBConfigurationError
 from app.schemas.movie_research import (
@@ -32,6 +37,19 @@ from app.services.recommendation_jobs import RecommendationJobNotFoundError
 
 
 router = APIRouter(prefix="/api/agents/movie-librarian-1", tags=["agents"])
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _library_import_errors():
+    try:
+        yield
+    except sqlite3.Error as error:
+        logger.warning("Library import SQLite error: %s", getattr(error, "sqlite_errorname", type(error).__name__))
+        raise RuntimeError("Не удалось сохранить фильм в базе данных. Попробуйте ещё раз.") from error
+    except TMDBAPIError as error:
+        logger.warning("Library import TMDB error: status=%s", error.status_code)
+        raise RuntimeError(error.user_message) from error
 
 
 class MediaSyncSettings(BaseModel):
@@ -185,7 +203,7 @@ def estimate_movie_dna(tmdb_id: Annotated[int, Path(gt=0)], request: Request):
     try:
         return build_movie_dna_service(request).estimate(
             movie,
-            create_brain=ReplicateGeminiClient.from_environment,
+            create_brain=lambda: ReplicateClient.from_environment(model=MINI_MODEL),
             create_tmdb=TMDBClient.from_environment,
         )
     except (ReplicateConfigurationError, TMDBConfigurationError) as error:
@@ -202,7 +220,7 @@ def estimate_movie_dna(tmdb_id: Annotated[int, Path(gt=0)], request: Request):
 def research_movies(payload: MovieResearchRequest, request: Request):
     try:
         librarian = MovieLibrarian(
-            brain=ReplicateGeminiClient.from_environment(),
+            brain=ReplicateClient.from_environment(model=NANO_MODEL),
             tmdb=TMDBClient.from_environment(),
             repository=request.app.state.movie_repository,
             mode=payload.mode,
@@ -222,7 +240,7 @@ def research_movies(payload: MovieResearchRequest, request: Request):
 def start_library_import(payload: MovieLibraryImportRequest, request: Request):
     try:
         movie_inputs = parse_movie_list(payload.text)
-        brain = ReplicateGeminiClient.from_environment()
+        brain = ReplicateClient.from_environment(model=NANO_MODEL)
         tmdb = TMDBClient.from_environment()
     except LibraryImportInputError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -237,13 +255,14 @@ def start_library_import(payload: MovieLibraryImportRequest, request: Request):
             mode="library",
             cancelled=cancelled,
         )
-        return LibraryImportService(
-            librarian=librarian,
-            movies=request.app.state.movie_repository,
-            people_sync=PeopleSynchronizer(
-                tmdb, request.app.state.people_repository
-            ),
-        ).run(movie_inputs, progress, cancelled)
+        with _library_import_errors():
+            return LibraryImportService(
+                librarian=librarian,
+                movies=request.app.state.movie_repository,
+                people_sync=PeopleSynchronizer(
+                    tmdb, request.app.state.people_repository
+                ),
+            ).run(movie_inputs, progress, cancelled)
 
     return request.app.state.library_import_jobs.start(run)
 
@@ -263,13 +282,14 @@ def start_candidate_import(
         raise HTTPException(status_code=503, detail=str(error)) from error
 
     def run(progress, cancelled):
-        return LibraryImportService(
-            librarian=None,
-            movies=request.app.state.movie_repository,
-            people_sync=PeopleSynchronizer(
-                tmdb, request.app.state.people_repository
-            ),
-        ).import_candidates(payload.tmdb_ids, progress, cancelled)
+        with _library_import_errors():
+            return LibraryImportService(
+                librarian=None,
+                movies=request.app.state.movie_repository,
+                people_sync=PeopleSynchronizer(
+                    tmdb, request.app.state.people_repository
+                ),
+            ).import_candidates(payload.tmdb_ids, progress, cancelled)
 
     return request.app.state.library_import_jobs.start(run)
 

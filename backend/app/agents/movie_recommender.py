@@ -11,7 +11,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from app.agents.movie_librarian import MovieLibrarian
-from app.clients.replicate_gemini import ReplicateGeminiClient
+from app.clients.replicate import ReplicateClient
 from app.clients.tmdb import TMDBAPIError, TMDBClient
 from app.core.cancellation import OperationCancelled
 from app.repositories.people import PeopleRepository
@@ -170,7 +170,7 @@ def _parse_structured_output(
 ) -> tuple[GeminiRecommendationOutput, int]:
     entries = raw.get("movies") if isinstance(raw, dict) else raw
     if not isinstance(entries, list):
-        raise MovieRecommenderOutputError("Gemini вернул ответ без списка произведений.")
+        raise MovieRecommenderOutputError("Модель вернула ответ без списка произведений.")
 
     candidate_fields = {
         field.alias or name: name for name, field in GeminiSuggestedMovie.model_fields.items()
@@ -212,7 +212,7 @@ class MovieRecommender:
     def __init__(
         self,
         *,
-        brain: ReplicateGeminiClient,
+        brain: ReplicateClient,
         tmdb: TMDBClient,
         librarian: MovieLibrarian,
         profile_builder: TasteProfileBuilder,
@@ -313,12 +313,11 @@ class MovieRecommender:
         prompt = json.dumps(prompt_payload, ensure_ascii=False, indent=2)
         self._check_cancelled(is_cancelled)
         report(
-            f"Отправляем Gemini запрос на {requested_count} рекомендаций."
+            f"Отправляем модели запрос на {requested_count} рекомендаций."
         )
         raw_output = self.brain.generate_json(
             f"{RECOMMENDATION_PROMPT}\n\n{STRUCTURED_OUTPUT if structured else LEGACY_OUTPUT}",
             prompt_payload,
-            temperature=0.35,
             max_output_tokens=8192 if has_wishes else 4096,
         )
         if structured:
@@ -342,12 +341,12 @@ class MovieRecommender:
         try:
             output = GeminiRecommendationOutput.model_validate(raw_output)
         except ValidationError as error:
-            raise MovieRecommenderOutputError("Gemini returned an invalid recommendation list") from error
+            raise MovieRecommenderOutputError("Model returned an invalid recommendation list") from error
         if len(output.movies) != requested_count:
             raise MovieRecommenderOutputError(
-                f"Gemini returned {len(output.movies)} movies; expected {requested_count}"
+                f"Model returned {len(output.movies)} movies; expected {requested_count}"
             )
-        report(f"Gemini вернул {len(output.movies)} фильмов.")
+        report(f"Модель вернула {len(output.movies)} фильмов.")
 
         stored_recommendations: list[dict[str, Any]] = []
         public_recommendations: list[TemporaryRecommendation] = []
@@ -459,6 +458,7 @@ class MovieRecommender:
                 scoreExplanation=explanation,
                 breakdown=breakdown,
                 canRequestDownload=not local_movie or local_movie["availability"] != "available",
+                availability=local_movie["availability"] if local_movie else None,
             )
             public_recommendations.append(public)
             stored_recommendations.append(
@@ -506,7 +506,7 @@ class MovieRecommender:
         if missing_count:
             rejected["Модель предложила меньше вариантов"] = missing_count
         if invalid_count:
-            rejected["В ответе Gemini были некорректные записи"] = invalid_count
+            rejected["В ответе модели были некорректные записи"] = invalid_count
         seen: set[tuple[str, int]] = set()
         accepted = []
         preferred = set(request.genres.preferred)
@@ -615,6 +615,7 @@ class MovieRecommender:
                 work=FilmographyWorkRead(**work), existingMovieId=local_match["id"] if local_match else None,
                 people=people, issues=issues, scoreExplanation=explanation,
                 breakdown=breakdown.model_copy(update={"chef_pick": False, "preferred_genre_bonus": bonus}),
+                availability=local_match["availability"] if local_match else None,
                 canRequestDownload=(
                     librarian_result is not None and (not local_movie or local_match is not None)
                     and (not local_match or local_match["availability"] != "available")

@@ -27,6 +27,13 @@ export interface MovieGenre {
   id: number
   canonicalName: string
   displayName: string
+  tmdbId?: number | null
+}
+
+export interface GenreIdentity {
+  name: string
+  canonicalName?: string
+  tmdbId?: number | null
 }
 
 export interface MovieUserData {

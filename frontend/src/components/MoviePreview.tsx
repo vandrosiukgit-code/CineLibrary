@@ -1,33 +1,34 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
+import type { DownloadReviewDecision, DownloadReviewItem } from '../data/movieApi'
 import type { FilmographyWork } from '../data/personApi'
+import { DownloadReviewActions, type DownloadFeedback } from './DownloadReviewActions'
 
 interface MoviePreviewProps {
   movie: FilmographyWork
   anchor: HTMLElement
   manual: boolean
   documentary?: boolean
-  config?: {
-    maxWidth?: number
-    requestDownload: 'enabled' | 'disabled' | 'hidden'
-  }
+  requestDownload: 'enabled' | 'disabled' | 'hidden'
+  downloadPending: boolean
+  downloadRequested: boolean
+  downloadResult?: DownloadFeedback
   actions: {
     onClose: (restoreFocus: boolean) => void
     onPointerEnter: () => void
     onPointerLeave: () => void
-    onRequestDownload?: () => Promise<void>
+    onRequestDownload: (tmdbId: number) => void
+    onDownloadReview: (attempt: DownloadReviewItem, decision: DownloadReviewDecision) => void
   }
 }
 
-export function MoviePreview({ movie, anchor, manual, documentary, config, actions }: MoviePreviewProps) {
+export function MoviePreview({
+  movie, anchor, manual, documentary, requestDownload, downloadPending, downloadRequested, downloadResult, actions,
+}: MoviePreviewProps) {
   const titleId = useId()
   const panel = useRef<HTMLElement>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
-  const pendingDownload = useRef(false)
-  const [downloadState, setDownloadState] = useState<'idle' | 'pending' | 'success' | 'error'>('idle')
-  const download = config?.requestDownload ?? 'hidden'
   const onClose = actions.onClose
-  const maxWidth = config?.maxWidth ?? 640
 
   useLayoutEffect(() => {
     const viewport = window.visualViewport
@@ -48,7 +49,7 @@ export function MoviePreview({ movie, anchor, manual, documentary, config, actio
         return
       }
       const margin = 12
-      const width = Math.min(maxWidth, viewWidth - margin * 2)
+      const width = Math.min(640, viewWidth - margin * 2)
       const above = box.top - topEdge - margin - 4
       const below = bottomEdge - box.bottom - margin - 4
       const compact = viewWidth < 700 || Math.max(above, below) < 265
@@ -79,7 +80,7 @@ export function MoviePreview({ movie, anchor, manual, documentary, config, actio
       viewport?.removeEventListener('resize', position)
       viewport?.removeEventListener('scroll', position)
     }
-  }, [anchor, maxWidth, onClose])
+  }, [anchor, onClose])
 
   useLayoutEffect(() => {
     if (manual) closeButton.current?.focus({ preventScroll: true })
@@ -108,19 +109,6 @@ export function MoviePreview({ movie, anchor, manual, documentary, config, actio
 
   const category = documentary ? 'Документальное кино' : movie.mediaType === 'tv' ? 'Сериал' : 'Фильм'
   const metadata = [movie.releaseYear, category, ...movie.genres].filter(Boolean).join(' · ')
-  const requestDownload = async () => {
-    if (pendingDownload.current || download !== 'enabled' || !actions.onRequestDownload) return
-    pendingDownload.current = true
-    setDownloadState('pending')
-    try {
-      await actions.onRequestDownload()
-      setDownloadState('success')
-    } catch {
-      setDownloadState('error')
-    } finally {
-      pendingDownload.current = false
-    }
-  }
 
   return createPortal(
     <section className="movie-preview" ref={panel} role="dialog" aria-labelledby={titleId}
@@ -141,14 +129,29 @@ export function MoviePreview({ movie, anchor, manual, documentary, config, actio
           <p>{movie.overview || 'Описание отсутствует.'}</p>
         </div>
       </div>
-      {download !== 'hidden' && <footer className="movie-preview-footer">
-        <button type="button" className="movie-download-button"
-          disabled={download !== 'enabled' || !actions.onRequestDownload || downloadState === 'pending'}
-          onClick={requestDownload}>
-          {downloadState === 'pending' ? 'Отправляем…' : 'Запросить загрузку'}
-        </button>
-        {downloadState === 'success' && <span role="status">Запрос отправлен.</span>}
-        {downloadState === 'error' && <span role="alert">Не удалось отправить запрос.</span>}
+      {requestDownload !== 'hidden' && <footer className="movie-preview-footer">
+        {downloadResult?.review ? (
+          <DownloadReviewActions attempt={downloadResult.review} disabled={requestDownload !== 'enabled'}
+            onReview={actions.onDownloadReview} />
+        ) : !downloadRequested && <button type="button" className="movie-download-button"
+          disabled={requestDownload !== 'enabled'}
+          onClick={() => actions.onRequestDownload(movie.tmdbMovieId)}>
+          {downloadPending ? 'Отправляем…' : 'Запросить загрузку'}
+        </button>}
+        {downloadRequested && !downloadResult?.review && downloadResult?.error !== null
+          && <span role="status">Заявка уже оформлена.</span>}
+        {requestDownload === 'disabled' && (!downloadRequested || downloadResult?.review)
+          && (!downloadPending || downloadResult?.review) && (
+          <span role="status">
+            {downloadPending ? 'Обрабатываем заявку…' : 'Дождитесь завершения заявки на другой фильм.'}
+          </span>
+        )}
+        {downloadResult?.error === null && (
+          <span role="status">
+            {downloadResult.confirmedManually ? 'Заявка отмечена как отправленная.' : 'Запрос отправлен в Telegram.'}
+          </span>
+        )}
+        {downloadResult?.error && <span role="alert">{downloadResult.error}</span>}
       </footer>}
     </section>,
     document.body,

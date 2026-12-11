@@ -1,36 +1,45 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
+import { generateUUID } from './utils/generateUUID'
 import {
   CatalogCategoryMenu, CatalogControls, CatalogGenresMenu, CatalogIcon, CatalogMenu, CatalogSortMenu,
 } from './components/CatalogControls'
 import {
-  availabilityDescriptions, availabilityLabels, compareCatalogNames, compareMovies, initialFilters, marksDescription,
+  availabilityDescriptions, availabilityLabels, catalogAvailability, collectGenreOptions,
+  compareCatalogNames, compareMovies, initialFilters, marksDescription,
   marksLabels, matchesCatalog, savedSort, watchLabels, type CatalogSort,
 } from './data/catalogFilters'
 import { ExternalAPIDialog, TelegramDialog } from './components/ConnectionSettings'
 import { MovieDetailCard } from './components/MovieDetailCard'
+import type { DownloadFeedback } from './components/DownloadReviewActions'
 import { MoviePreview } from './components/MoviePreview'
 import { PersonFilmography } from './components/PersonFilmography'
 import { RecommendationResults } from './components/RecommendationResults'
 import {
+  DownloadDeliveryError,
+  hasBlockingDownloadRequest,
+  loadDownloadRequests,
   loadTasteTags,
   loadMovies,
   loadTmdbGenres,
   requestMoviesByTmdb,
+  reviewDownload,
   saveUserData,
   type MovieView,
+  type DownloadReviewDecision,
+  type DownloadReviewItem,
   type TasteTagDefinition,
   type TmdbGenreDictionary,
 } from './data/movieApi'
 import type {
   MovieCredit,
   MovieUserDataUpdate,
+  AvailabilityStatus,
 } from './data/movieCatalog'
 import {
   loadFilmographyWork,
   loadPerson,
-  type FilmographyWork,
   type PersonFilmographyItem,
   type PersonRecord,
 } from './data/personApi'
@@ -57,6 +66,7 @@ import {
   startLibraryImport,
   type LibraryImportItem,
   type LibraryImportLog,
+  type MediaSyncStatus,
 } from './data/librarianApi'
 import MediaSyncDialog from './components/MediaSyncDialog'
 import {
@@ -91,7 +101,7 @@ function formatPersonBirth(value: string) {
 }
 
 interface FilmographyPreview {
-  work: FilmographyWork
+  work: PersonFilmographyItem
   anchor: HTMLElement
   manual: boolean
   documentary: boolean
@@ -238,6 +248,8 @@ function CineLibraryHero() {
   )
 }
 
+const EMPTY_CATALOG: MovieView[] = []
+
 function App() {
   const [isMenuOpen, setIsMenuOpen] = useState(false)
   const [connectionDialog, setConnectionDialog] = useState<'telegram' | 'api' | null>(null)
@@ -248,17 +260,38 @@ function App() {
   }, [isMenuOpen])
 
   const [knownMovies, setKnownMovies] = useState<MovieView[]>([])
+  const [catalogRevision, setCatalogRevision] = useState(0)
+  const [loadedCatalogRevision, setLoadedCatalogRevision] = useState<number | null>(null)
+  const [mediaCatalog, setMediaCatalog] = useState<{
+    status: MediaSyncStatus
+    revision: number
+    movies: MovieView[] | null
+  } | null>(null)
   const [changingWatchId, setChangingWatchId] = useState<number | null>(null)
   const [watchNotice, setWatchNotice] = useState<MovieView | null>(null)
   const [search, setSearch] = useState('')
-  const [filters, setFilters] = useState(initialFilters)
+  const [filters, setFilters] = useState(() => ({ ...initialFilters, availability: 'available' }))
   const [sort, setSort] = useState<CatalogSort>(savedSort)
-  const movies = useMemo(() => knownMovies
-    .filter(movie => matchesCatalog(movie, filters, search))
-    .sort((a, b) => compareMovies(a, b, sort)), [knownMovies, filters, search, sort])
-  const knownGenres = Array.from(new Set(knownMovies.flatMap(movie => movie.genres))).sort((a,b) => a.localeCompare(b,'ru'))
+  const mediaStatus = filters.availability === 'available' || filters.availability === 'downloading'
+    ? filters.availability : null
+  const currentMedia = mediaCatalog?.status === mediaStatus && mediaCatalog.revision === catalogRevision
+    ? mediaCatalog : null
+  const catalogMovies = mediaStatus ? currentMedia?.movies ?? EMPTY_CATALOG : knownMovies
+  const knownGenres = useMemo(() => collectGenreOptions(catalogMovies.flatMap(movie => movie.genreDetails)), [catalogMovies])
+  const [appliedCatalogGenres, setAppliedCatalogGenres] = useState(knownGenres)
+  const catalogReady = mediaStatus ? currentMedia?.movies != null : loadedCatalogRevision === catalogRevision
+  if (catalogReady && appliedCatalogGenres !== knownGenres) {
+    setAppliedCatalogGenres(knownGenres)
+    const genres = knownGenres.reconcileSelection(filters.genres)
+    if (genres !== filters.genres) setFilters({ ...filters, genres })
+  }
+  const movies = useMemo(() => catalogMovies
+    .filter(movie => matchesCatalog(movie, filters, search, knownGenres.keyFor))
+    .sort((a, b) => compareMovies(a, b, sort)), [catalogMovies, filters, search, sort, knownGenres])
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState('')
+  const catalogLoading = mediaStatus ? currentMedia === null : isLoading
+  const catalogError = currentMedia?.movies === null ? 'Не удалось загрузить медиатеку.' : error
   const [selectedMovie, setSelectedMovie] = useState<MovieView | null>(null)
   const [selectedPerson, setSelectedPerson] = useState<MovieCredit | null>(null)
   const [personDetails, setPersonDetails] = useState<PersonRecord | null>(null)
@@ -276,7 +309,7 @@ function App() {
   const [filmographyPreview, setFilmographyPreview] =
     useState<FilmographyPreview | null>(null)
   const [filmographyDetail, setFilmographyDetail] = useState<{
-    work: FilmographyWork
+    work: PersonFilmographyItem
     detailsUnavailable: boolean
   } | null>(null)
   const personDialogRef = useRef<HTMLDivElement>(null)
@@ -286,7 +319,8 @@ function App() {
   const personOpenerRef = useRef<{ trigger: HTMLElement; dialog: HTMLElement | null; scrollTop: number } | null>(null)
   const [requestingMovieId, setRequestingMovieId] = useState<number | null>(null)
   const requestInFlight = useRef(false)
-  const [downloadResult, setDownloadResult] = useState<{ tmdbId: number; success: boolean } | null>(null)
+  const [downloadResults, setDownloadResults] = useState<Partial<Record<number, DownloadFeedback>>>({})
+  const [activeDownloadIds, setActiveDownloadIds] = useState<ReadonlySet<number>>(() => new Set())
   const [enlargedImage, setEnlargedImage] = useState<{
     src: string
     alt: string
@@ -306,7 +340,6 @@ function App() {
   const [libraryImportError, setLibraryImportError] = useState('')
   const [isLibraryImportRunning, setIsLibraryImportRunning] = useState(false)
   const [isStoppingLibraryImport, setIsStoppingLibraryImport] = useState(false)
-  const [catalogRevision, setCatalogRevision] = useState(0)
   const libraryHeading = useRef<HTMLHeadingElement>(null)
   const [configuratorStep, setConfiguratorStep] = useState(0)
   const [visitedConfiguratorSteps, setVisitedConfiguratorSteps] = useState([0])
@@ -372,7 +405,7 @@ function App() {
   const selectedMovieId = selectedMovie?.id
   const selectedMovieTmdbId = selectedMovie?.tmdbId ?? null
 
-  const showMediaStatus = (availability: string) => {
+  const showMediaStatus = (availability: MediaSyncStatus | '') => {
     setWatchNotice(null)
     setSearch('')
     setFilters({ ...initialFilters, availability })
@@ -427,7 +460,7 @@ function App() {
     setPersonLoadAttempt(attempt => attempt + 1)
   }
 
-  const openFilmographyDetail = (row: HTMLButtonElement, work: FilmographyWork) => {
+  const openFilmographyDetail = (row: HTMLButtonElement, work: PersonFilmographyItem) => {
     closeFilmographyPreview(false)
     filmographyReturnRef.current = {
       row,
@@ -586,11 +619,42 @@ function App() {
     setIsLoading(true)
     setError('')
     loadMovies('', 'all', { genre: '', sort: 'title_asc' }, controller.signal)
-      .then(items => { if (!controller.signal.aborted) setKnownMovies(items) })
+      .then(items => {
+        if (controller.signal.aborted) return
+        setKnownMovies(items)
+        setLoadedCatalogRevision(catalogRevision)
+      })
       .catch(() => { if (!controller.signal.aborted) setError('Не удалось загрузить библиотеку.') })
       .finally(() => { if (!controller.signal.aborted) setIsLoading(false) })
     return () => controller.abort()
   }, [catalogRevision])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    loadDownloadRequests(controller.signal)
+      .then((requests) => {
+        if (!controller.signal.aborted) {
+          const active = requests.filter((request) => request.status === 'requested')
+          setActiveDownloadIds((current) => new Set([...current, ...active.map((request) => request.tmdbMovieId)]))
+        }
+      })
+      .catch(() => {
+        // The write endpoint also checks active requests when the list is unavailable.
+      })
+    return () => controller.abort()
+  }, [])
+
+  useEffect(() => {
+    if (!mediaStatus) return
+    const controller = new AbortController()
+    const save = (movies: MovieView[] | null) => {
+      if (!controller.signal.aborted) setMediaCatalog({ status: mediaStatus, revision: catalogRevision, movies })
+    }
+    loadMovies('', 'all', { genre: '', sort: 'title_asc', availability: mediaStatus, personalLibrary: false }, controller.signal)
+      .then(save)
+      .catch(() => save(null))
+    return () => controller.abort()
+  }, [mediaStatus, catalogRevision])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -733,6 +797,7 @@ function App() {
           setIsLibraryImportRunning(false)
           setIsStoppingLibraryImport(false)
           setLibraryImportJobId(null)
+          setCatalogRevision((revision) => revision + 1)
           return
         }
         window.setTimeout(poll, 1000)
@@ -776,19 +841,21 @@ function App() {
 
     const controller = new AbortController()
     loadPerson(selectedPerson.personId, controller.signal)
-      .then(setPersonDetails)
-      .catch((requestError: unknown) => {
-        if (requestError instanceof DOMException && requestError.name === 'AbortError') {
-          return
-        }
-        setPersonError('Не удалось загрузить карточку человека.')
+      .then((person) => {
+        if (controller.signal.aborted) return
+        setPersonDetails((current) => person.filmographyUnavailable && current?.id === person.id
+          && !current.filmographyUnavailable ? current : person)
+        setPersonError(person.filmographyUnavailable ? 'Не удалось обновить фильмографию.' : '')
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setPersonError('Не удалось загрузить карточку человека.')
       })
       .finally(() => {
         if (!controller.signal.aborted) setIsPersonLoading(false)
       })
 
     return () => controller.abort()
-  }, [selectedPerson, personLoadAttempt])
+  }, [selectedPerson, personLoadAttempt, catalogRevision])
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -834,16 +901,29 @@ function App() {
     isMenuOpen,
   ])
 
-  const movieDownloadAction = selectedMovieTmdbId === null || selectedMovie?.availability === 'available'
-    ? 'hidden'
-    : requestingMovieId === null ? 'enabled' : 'disabled'
+
+  const getDownloadState = (tmdbId: number | null, availability: AvailabilityStatus | null) => ({
+    requestDownload: tmdbId === null || availability === 'available' ? 'hidden' : requestingMovieId === null ? 'enabled' : 'disabled',
+    downloadPending: tmdbId !== null && requestingMovieId === tmdbId,
+    downloadResult: tmdbId === null ? undefined : downloadResults[tmdbId],
+    downloadRequested: tmdbId !== null && hasBlockingDownloadRequest(activeDownloadIds, tmdbId, availability),
+  } as const)
+  const getFilmographyDownloadState = (work: PersonFilmographyItem) => getDownloadState(
+    work.mediaType === 'movie' ? work.tmdbMovieId : null,
+    work.availability,
+  )
   const watchedLibrary = useMemo(() => knownMovies.filter(movie => movie.inLibrary && movie.watched), [knownMovies])
-  const referenceGenres = useMemo(() => [...new Set(watchedLibrary.flatMap(movie => movie.genres))]
-    .sort((left, right) => left.localeCompare(right, 'ru')), [watchedLibrary])
+  const referenceGenres = useMemo(() => collectGenreOptions(watchedLibrary.flatMap(movie => movie.genreDetails)), [watchedLibrary])
+  const [appliedReferenceGenres, setAppliedReferenceGenres] = useState(referenceGenres)
+  if (loadedCatalogRevision === catalogRevision && appliedReferenceGenres !== referenceGenres) {
+    setAppliedReferenceGenres(referenceGenres)
+    const genres = referenceGenres.reconcileSelection(referenceFilters.genres)
+    if (genres !== referenceFilters.genres) setReferenceFilters({ ...referenceFilters, genres })
+  }
   const referenceResults = useMemo(() => watchedLibrary
-    .filter(movie => matchesCatalog(movie, referenceFilters, configuratorSearch))
+    .filter(movie => matchesCatalog(movie, referenceFilters, configuratorSearch, referenceGenres.keyFor))
     .sort((left, right) => compareMovies(left, right, referenceSort)),
-  [watchedLibrary, referenceFilters, configuratorSearch, referenceSort])
+  [watchedLibrary, referenceFilters, configuratorSearch, referenceSort, referenceGenres])
   const recommendationGenres = useMemo(() => {
     const byId = new Map<number, { id: number; name: string; types: ('movie' | 'tv')[] }>()
     for (const type of ['movie', 'tv'] as const) {
@@ -986,7 +1066,7 @@ function App() {
       }
       const serialized = JSON.stringify(snapshot)
       if (recommendationAttempt.current?.snapshot !== serialized) {
-        recommendationAttempt.current = { key: crypto.randomUUID(), snapshot: serialized }
+        recommendationAttempt.current = { key: generateUUID(), snapshot: serialized }
       }
       const job = await startRecommendationJob(snapshot, recommendationAttempt.current.key)
       setSubmittedRecommendation(snapshot)
@@ -1088,6 +1168,13 @@ function App() {
             )
           : [...currentMovies, updatedMovie]
       })
+      setMediaCatalog(current => current?.movies ? {
+        ...current,
+        movies: current.movies.map(item => item.id === updatedMovie.id ? updatedMovie : item),
+      } : current)
+      if (updatedMovie.inLibrary !== movie.inLibrary) {
+        setCatalogRevision(revision => revision + 1)
+      }
       setError('')
       return updatedMovie
     } catch {
@@ -1123,20 +1210,43 @@ function App() {
     if (saved) cancelMovieEditing()
   }
 
-  const submitDownloadRequest = async (tmdbMovieId: number) => {
+  const rememberActiveDownloads = (ids: number[]) => {
+    setActiveDownloadIds((current) => new Set([...current, ...ids]))
+  }
+
+  const submitDownloadRequest = async (
+    tmdbMovieId: number, review?: { attempt: DownloadReviewItem; decision: DownloadReviewDecision },
+  ) => {
     if (requestInFlight.current) return
     requestInFlight.current = true
     setRequestingMovieId(tmdbMovieId)
-    setDownloadResult(null)
+    if (!review) setDownloadResults((current) => ({ ...current, [tmdbMovieId]: undefined }))
     try {
-      await requestMoviesByTmdb([tmdbMovieId])
-      setDownloadResult({ tmdbId: tmdbMovieId, success: true })
-    } catch {
-      setDownloadResult({ tmdbId: tmdbMovieId, success: false })
+      const confirmed = review
+        ? [await reviewDownload(review.attempt, review.decision)]
+        : await requestMoviesByTmdb([tmdbMovieId])
+      rememberActiveDownloads(confirmed.map(({ downloadRequest }) => downloadRequest.tmdbMovieId))
+      setDownloadResults((current) => ({
+        ...current, [tmdbMovieId]: { error: null, confirmedManually: review?.decision === 'found' },
+      }))
+    } catch (error) {
+      const feedback: DownloadFeedback = {
+        error: error instanceof DownloadDeliveryError
+          ? error.message
+          : 'Не удалось отправить запрос на загрузку. Попробуйте ещё раз.',
+        review: error instanceof DownloadDeliveryError
+          ? error.reviewRequired.find((attempt) => attempt.tmdbMovieId === tmdbMovieId)
+          : undefined,
+      }
+      setDownloadResults((current) => ({ ...current, [tmdbMovieId]: feedback }))
     } finally {
       requestInFlight.current = false
       setRequestingMovieId(null)
     }
+  }
+
+  const submitDownloadReview = (attempt: DownloadReviewItem, decision: DownloadReviewDecision) => {
+    void submitDownloadRequest(attempt.tmdbMovieId, { attempt, decision })
   }
 
   const toggleTasteTag = (tag: TasteTagDefinition) => {
@@ -1249,13 +1359,17 @@ function App() {
         <section className="content-section">
           <div className="section-heading">
             <div>
-              <h2 ref={libraryHeading} tabIndex={-1}>Моя библиотека</h2>
+              <h2 ref={libraryHeading} tabIndex={-1}>{mediaStatus ? availabilityLabels[mediaStatus] : 'Моя библиотека'}</h2>
 
-              {!isLoading && <p aria-live="polite">Найдено: {movies.length} из {knownMovies.length}</p>}
+              {!catalogLoading && <p aria-live="polite">Найдено: {movies.length} из {catalogMovies.length}</p>}
             </div>
+            <button type="button" className="catalog-trigger"
+              onClick={() => showMediaStatus(mediaStatus ? '' : 'available')}>
+              {mediaStatus ? 'Моя библиотека' : 'На диске'}
+            </button>
           </div>
-          <CatalogControls f={filters} change={(next) => { setWatchNotice(null); setFilters(next) }}
-            genres={knownGenres} search={search}
+          <CatalogControls key={mediaStatus} f={filters} change={(next) => { setWatchNotice(null); setFilters(next) }}
+            genres={knownGenres.options} search={search}
             setSearch={(next) => { setWatchNotice(null); setSearch(next) }} sort={sort} setSort={setSort} />
 
           <div className="catalog-watch-notice" role="status">
@@ -1264,19 +1378,20 @@ function App() {
               : null}
           </div>
 
-          {error && <div className="library-message error-message">{error}</div>}
+          {catalogError && <div className="library-message error-message">{catalogError}</div>}
 
-          {isLoading && (
-            <div className="library-message">Загрузка библиотеки…</div>
+          {catalogLoading && (
+            <div className="library-message">{mediaStatus ? 'Загрузка медиатеки…' : 'Загрузка библиотеки…'}</div>
           )}
 
-          {!isLoading && !error && movies.length === 0 && (
+          {!catalogLoading && !catalogError && movies.length === 0 && (
             <div className="library-message">Фильмы не найдены.</div>
           )}
 
           <div className="movie-grid">
-            {movies.map((movie) => (
-              <article
+            {movies.map((movie) => {
+              const availability = catalogAvailability(movie.availability)
+              return <article
                 className="movie-card"
                 key={movie.id}
               >
@@ -1304,16 +1419,17 @@ function App() {
                     {movie.year} · {movie.genre}
                   </p>
                   <div className="catalog-statuses">
-                    <span className={'disk-' + movie.availability} title={availabilityDescriptions[movie.availability]}>
-                      <CatalogIcon name="film"/>{availabilityLabels[movie.availability]}
+                    <span className={'disk-' + availability} title={availabilityDescriptions[availability]}>
+                      <CatalogIcon name="film"/>{availabilityLabels[availability]}
                     </span>
                     <span className={movie.hasPersonalMarks ? 'personal-marks-present' : undefined} title={marksDescription}>
                       <CatalogIcon name={movie.hasPersonalMarks ? 'marked' : 'empty'}/>{marksLabels[movie.hasPersonalMarks ? 'yes' : 'no']}
                     </span>
                   </div>
-                  <div className="catalog-actions">
+                  {(movie.inLibrary || movie.availability === 'available') && <div className="catalog-actions">
                   <button type="button" className={movie.watched ? 'watch-status-button' : 'watch-status-button watch-wanted'}
-                    aria-label={`${movie.title}: ${movie.watched ? 'отметить «Хочу посмотреть»' : 'отметить «Посмотрел»'}`}
+                    aria-label={`${movie.title}: ${!movie.inLibrary ? 'отметить просмотренным'
+                      : movie.watched ? 'отметить «Хочу посмотреть»' : 'отметить «Посмотрел»'}`}
                     disabled={changingWatchId !== null}
                     onClick={async () => {
                       setChangingWatchId(movie.id)
@@ -1325,9 +1441,10 @@ function App() {
                       finally { setChangingWatchId(null) }
                     }}>
                     <CatalogIcon name={movie.watched ? 'eye' : 'bookmark'}/>
-                    <span>{changingWatchId === movie.id ? 'Сохраняем…' : watchLabels[movie.watched ? 'yes' : 'no']}</span>
+                    <span>{changingWatchId === movie.id ? 'Сохраняем…'
+                      : !movie.inLibrary ? 'Отметить просмотренным' : watchLabels[movie.watched ? 'yes' : 'no']}</span>
                   </button>
-                    <CatalogMenu label={'Действия: '+movie.title} value="⋮">{close =>
+                    {movie.inLibrary && <CatalogMenu label={'Действия: '+movie.title} value="⋮">{close =>
                       <button className="catalog-delete" disabled={changingWatchId !== null} onClick={async () => {
                         close()
                         if (!window.confirm('Удалить «'+movie.title+'» из личной библиотеки? Просмотр, оценка, теги и комментарий будут удалены. Файлы на диске сохранятся.')) return
@@ -1337,11 +1454,11 @@ function App() {
                           setKnownMovies(items => items.filter(item => item.id !== movie.id))
                           setCatalogRevision(revision => revision+1)
                         } catch { setError('Не удалось удалить фильм из личной библиотеки.') }
-                      }}><CatalogIcon name="trash"/>Удалить из каталога</button>}</CatalogMenu>
-                  </div>
+                      }}><CatalogIcon name="trash"/>Удалить из каталога</button>}</CatalogMenu>}
+                  </div>}
                 </div>
               </article>
-            ))}
+            })}
           </div>
         </section>
       </main>
@@ -1550,6 +1667,8 @@ function App() {
                 result={recommendationResult}
                 requestedCount={submittedRecommendation?.limit ?? recommendationCount}
                 knownMovies={knownMovies}
+                activeDownloadIds={activeDownloadIds}
+                onDownloadsConfirmed={rememberActiveDownloads}
                 onBack={() => setRecommendationResult(null)}
               />
             ) : isConfiguratorSummary ? (
@@ -1742,7 +1861,7 @@ function App() {
                           setReferenceFilters((filters) => ({ ...filters, category }))
                           setReferenceVisibleCount(referencePageSize)
                         }} />
-                        <CatalogGenresMenu genres={referenceGenres} value={referenceFilters} change={(value) => {
+                        <CatalogGenresMenu genres={referenceGenres.options} value={referenceFilters} change={(value) => {
                           setReferenceFilters((filters) => ({ ...filters, ...value }))
                           setReferenceVisibleCount(referencePageSize)
                         }} />
@@ -2041,20 +2160,19 @@ function App() {
           movie={selectedMovie}
           config={{
             availabilityLabel: selectedMovie.id > 0
-              ? availabilityLabels[selectedMovie.availability]
+              ? availabilityLabels[catalogAvailability(selectedMovie.availability)]
               : null,
             showPersonalImpressions: selectedMovie.inLibrary,
-            requestDownload: movieDownloadAction,
           }}
           actions={{
             onClose: closeMovie,
             onEnlargePoster: (src, alt) => setEnlargedImage({ src, alt }),
             onOpenPerson: openPerson,
             onRequestDownload: submitDownloadRequest,
+            onDownloadReview: submitDownloadReview,
           }}
           closeButtonRef={movieCloseButtonRef}
-          downloadPending={selectedMovieTmdbId !== null && requestingMovieId === selectedMovieTmdbId}
-          downloadResult={downloadResult?.tmdbId === selectedMovieTmdbId ? downloadResult?.success : undefined}
+          {...getDownloadState(selectedMovieTmdbId, selectedMovie.availability)}
           editor={{
             isMovieEditing,
             draftPersonalRating,
@@ -2102,7 +2220,7 @@ function App() {
               <p className="person-modal-message">Загружаем карточку…</p>
             )}
 
-            {personError && (
+            {personError && !personDetails?.filmographyUnavailable && (
               <p className="person-modal-message person-modal-error">
                 {personError}
                 {selectedPerson.personId !== null && (
@@ -2206,9 +2324,12 @@ function App() {
           work={filmographyDetail.work}
           detailsUnavailable={filmographyDetail.detailsUnavailable}
           closeButtonRef={filmographyCloseButtonRef}
+          {...getFilmographyDownloadState(filmographyDetail.work)}
           actions={{
             onClose: () => setFilmographyDetail(null),
             onEnlargePoster: (src, alt) => setEnlargedImage({ src, alt }),
+            onRequestDownload: submitDownloadRequest,
+            onDownloadReview: submitDownloadReview,
           }}
         />
       )}
@@ -2220,11 +2341,13 @@ function App() {
           anchor={filmographyPreview.anchor}
           manual={filmographyPreview.manual}
           documentary={filmographyPreview.documentary}
-          config={{ requestDownload: 'disabled' }}
+          {...getFilmographyDownloadState(filmographyPreview.work)}
           actions={{
             onClose: closeFilmographyPreview,
             onPointerEnter: clearPreviewTimer,
             onPointerLeave: scheduleFilmographyPreviewClose,
+            onRequestDownload: submitDownloadRequest,
+            onDownloadReview: submitDownloadReview,
           }}
         />
       )}

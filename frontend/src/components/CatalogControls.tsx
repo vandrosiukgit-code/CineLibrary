@@ -1,5 +1,8 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { availabilityLabels, initialFilters, marksLabels, sortGroups, sortKey, watchLabels, type CatalogSort, type Filters } from '../data/catalogFilters'
+import {
+  availabilityLabels, initialFilters, personalRatings, sortGroups, sortKey, watchLabels,
+  type CatalogSort, type Filters, type GenreOption,
+} from '../data/catalogFilters'
 import './CatalogControls.css'
 
 const icons = {
@@ -85,18 +88,19 @@ export function CatalogCategoryMenu({ category, change }: {
 }
 
 export function CatalogGenresMenu({ genres, value, change }: {
-  genres: string[]
+  genres: GenreOption[]
   value: Pick<Filters, 'genres' | 'allGenres'>
   change: (value: Pick<Filters, 'genres' | 'allGenres'>) => void
 }) {
   const selected = value.genres
+  const selectedNames = selected.map(key => genres.find(genre => genre.key === key)?.name ?? 'Недоступный жанр')
   const mode = value.allGenres ? 'Все выбранные (И)' : 'Любой выбранный (ИЛИ)'
   return (
     <CatalogMenu
       label="Жанры"
       active={!!selected.length}
-      value={selected.length > 1 ? 'Жанры: ' + selected.length : selected[0]}
-      description={selected.length > 1 ? [selected.join(', '), mode].join(' · ') : selected[0]}
+      value={selected.length > 1 ? 'Жанры: ' + selected.length : selectedNames[0]}
+      description={selected.length > 1 ? [selectedNames.join(', '), mode].join(' · ') : selectedNames[0]}
     >
       {() => <>
         <button onClick={() => change({ genres: [], allGenres: false })}>Все жанры</button>
@@ -106,13 +110,13 @@ export function CatalogGenresMenu({ genres, value, change }: {
           Все выбранные (И)
         </label>
         <small>{value.allGenres ? 'Совпадают все жанры' : 'Совпадает любой жанр (ИЛИ)'}</small>
-        {genres.map(genre => (
-          <label key={genre}>
-            <input type="checkbox" checked={selected.includes(genre)} onChange={event => change({
+        {genres.map(({ key, name }) => (
+          <label key={key}>
+            <input type="checkbox" checked={selected.includes(key)} onChange={event => change({
               ...value,
-              genres: event.target.checked ? [...selected, genre] : selected.filter(item => item !== genre),
+              genres: event.target.checked ? [...selected, key] : selected.filter(item => item !== key),
             })} />
-            {genre.charAt(0).toLocaleUpperCase('ru') + genre.slice(1)}
+            {name.charAt(0).toLocaleUpperCase('ru') + name.slice(1)}
           </label>
         ))}
       </>}
@@ -121,16 +125,42 @@ export function CatalogGenresMenu({ genres, value, change }: {
 }
 
 export function CatalogControls({ f, change, genres, search, setSearch, sort, setSort }: {
-  f: Filters; change: (f: Filters) => void; genres: string[]; search: string; setSearch: (s: string) => void
+  f: Filters; change: (f: Filters) => void; genres: GenreOption[]; search: string; setSearch: (s: string) => void
   sort: CatalogSort; setSort: (s: CatalogSort) => void
 }) {
-  function single(key: 'availability'|'watch'|'marks', label: string, options: [string, string, (keyof typeof icons)?, string?][]) {
+  function single(key: 'availability'|'watch', label: string, options: [string, string, (keyof typeof icons)?, string?][]) {
     return <CatalogMenu label={label} active={!!f[key]} value={options.find(([id]) => id && id === f[key])?.[1]}>{close =>
       options.map(([id, name, icon, tone]) => <button key={id} aria-pressed={f[key] === id} onClick={() => { change({...f,[key]:id}); close() }}>
         {icon && <span className={tone}><CatalogIcon name={icon}/></span>}{name}
       </button>)}</CatalogMenu>
   }
-  const ratings = [f.rating === null ? '' : 'Моя ≥ ' + f.rating, f.tmdb === null ? '' : 'TMDB ≥ ' + f.tmdb].filter(Boolean).join(', ')
+  const minInput = useRef<HTMLInputElement>(null), maxInput = useRef<HTMLInputElement>(null)
+  const [error, setError] = useState('')
+  const errorId = useId()
+  const { min, max, includeUnrated } = f.tmdb
+  const range = min !== null && max !== null ? (min === max ? String(min) : min + '–' + max)
+    : min !== null ? 'от ' + min : max !== null ? 'до ' + max : ''
+  const tmdbSummary = [range, includeUnrated && 'без рейтинга'].filter(Boolean).join(', ')
+  const choices = [...personalRatings].reverse()
+  const selected = [...choices, null].filter(value => f.rating.includes(value))
+  const ratings = [selected.length && 'Моя: ' + selected.map(value => value ?? 'без оценки').join(', '),
+    tmdbSummary && 'TMDB: ' + tmdbSummary].filter(Boolean).join(' · ')
+
+  function updateBounds() {
+    const lower = minInput.current!, upper = maxInput.current!
+    const inputs = [lower, upper]
+    const min = lower.value === '' ? null : lower.valueAsNumber
+    const max = upper.value === '' ? null : upper.valueAsNumber
+    const message = inputs.some(input => input.validity.badInput || input.validity.rangeOverflow || input.validity.rangeUnderflow)
+      ? 'Введите число от 0 до 10.' : min !== null && max !== null && min > max ? 'Значение «От» больше значения «До».' : ''
+    setError(message)
+    if (!message) change({ ...f, tmdb: { ...f.tmdb, min, max } })
+  }
+  function resetBounds() {
+    if (minInput.current) minInput.current.value = ''
+    if (maxInput.current) maxInput.current.value = ''
+    setError('')
+  }
   return <div className="catalog-controls"><div className="catalog-search-row">
     <label><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg>
       <input aria-label="Поиск фильмов" type="search" placeholder="Название, актёр или режиссёр" value={search} onChange={e => setSearch(e.target.value)}/></label>
@@ -142,19 +172,37 @@ export function CatalogControls({ f, change, genres, search, setSearch, sort, se
       ['', 'Любое наличие'],
       ['available', availabilityLabels.available, 'film', 'disk-available'],
       ['downloading', availabilityLabels.downloading, 'film', 'disk-downloading'],
-      ['interrupted', availabilityLabels.interrupted, 'film', 'disk-missing'],
       ['missing', availabilityLabels.missing, 'film', 'disk-missing'],
     ])}
     {single('watch', 'Статус просмотра', [
       ['', 'Любой статус'], ['yes', watchLabels.yes, 'eye'], ['no', watchLabels.no, 'bookmark', 'watch-wanted'],
     ])}
-    {single('marks', 'Мои отметки', [
-      ['', 'Любые отметки'], ['yes', marksLabels.yes, 'marked', 'personal-marks-present'], ['no', marksLabels.no, 'empty'],
-    ])}
-    <CatalogMenu label="Оценки" active={!!ratings} value={ratings}>{() => (['rating','tmdb'] as const).map(key => {
-      const personal = key === 'rating', name = personal ? 'Моя оценка' : 'Рейтинг TMDB'
-      return <section key={key}><label><input type="checkbox" checked={f[key] !== null} onChange={e=>change({...f,[key]:e.target.checked?(personal?4:6):null})}/>{name}</label>
-        {f[key] !== null && <label>От {f[key]}<input aria-label={name+' от'} type="range" min={personal?1:0} max={personal?5:10} step={personal?1:0.5} value={f[key]} onChange={e=>change({...f,[key]:Number(e.target.value)})}/></label>}</section>
-    })}</CatalogMenu>
-  </div>{(f.category || f.genres.length>0 || f.allGenres || f.availability || f.watch || f.marks || ratings) && <button className="catalog-reset" onClick={()=>change(initialFilters)}>Сбросить фильтры</button>}</div>
+    <CatalogMenu label="Оценки" active={!!ratings} value={ratings}>{() => <>
+      <section><strong>Моя оценка</strong>
+        {[...choices, null].map(value => <label key={value ?? 'unrated'}>
+          <input type="checkbox" checked={f.rating.includes(value)} onChange={event => change({ ...f,
+            rating: event.target.checked ? [...f.rating, value] : f.rating.filter(item => item !== value),
+          })} />
+          {value === null ? 'Без оценки' : <><span aria-hidden="true">{'★'.repeat(value)}{'☆'.repeat(5 - value)}</span>{value}</>}
+        </label>)}
+        <button onClick={() => change({ ...f, rating: [] })}>Сбросить мою оценку</button>
+      </section>
+      <section><strong>Рейтинг TMDB</strong>
+        <div className="catalog-rating-bounds">
+          {(['min', 'max'] as const).map(bound => <label key={bound}>{bound === 'min' ? 'От' : 'До'}
+            <input ref={bound === 'min' ? minInput : maxInput} type="number" inputMode="decimal" min="0" max="10" step="0.5"
+              defaultValue={f.tmdb[bound] ?? ''} aria-invalid={!!error} aria-describedby={error ? errorId : undefined}
+              onInput={updateBounds}/>
+          </label>)}
+        </div>
+        {error && <small role="alert" id={errorId}>{error}</small>}
+        <label><input type="checkbox" checked={includeUnrated} onChange={event => change({ ...f,
+          tmdb: { ...f.tmdb, includeUnrated: event.target.checked },
+        })}/>Без рейтинга</label>
+        <button onClick={() => { resetBounds(); change({ ...f, tmdb: initialFilters.tmdb }) }}>Сбросить рейтинг TMDB</button>
+      </section>
+      <button onClick={() => { resetBounds(); change({ ...f, rating: [], tmdb: initialFilters.tmdb }) }}>Сбросить оценки</button>
+    </>}</CatalogMenu>
+  </div>{(f.category || f.genres.length>0 || f.allGenres || f.availability || f.watch || ratings || error) &&
+    <button className="catalog-reset" onClick={() => { resetBounds(); change(initialFilters) }}>Сбросить фильтры</button>}</div>
 }

@@ -61,5 +61,10 @@
   .catalog-actions .watch-status-button { padding-inline: 0; }
   .catalog-search-row { grid-template-columns: 1fr; }
   .catalog-filter-row { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:600px), (pointer:coarse) {
   .catalog-popover label,.catalog-popover button { min-height:44px; }
 }
+.catalog-rating-bounds { display: flex; }
+.catalog-rating-bounds label { width: auto; }
+.catalog-rating-bounds input { width: 4.5em; padding: 4px; font: inherit; color: inherit; background: #191c24; border: 1px solid #49505f; border-radius: 4px; }

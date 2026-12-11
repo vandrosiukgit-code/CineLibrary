@@ -2,18 +2,23 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from shutil import copyfile
+from sqlite3 import connect
+from sqlite3 import OperationalError
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.clients.tmdb import TMDBClient, TMDBConfigurationError
+from app.clients.tmdb import TMDBAPIError, TMDBClient, TMDBConfigurationError
+from app.database import MovieDatabase, SQL_DIR
 from app.main import create_app
+from app.repositories.movies import MovieRepository
 from app.repositories.recommendation_sessions import RecommendationSessionNotFoundError
 from app.schemas.movies import MovieDraftImportRequest
 from app.services.movie_card_builder import MovieCardBuilder
-from app.services.telegram_delivery import TelegramDeliveryService
+from app.services.telegram_delivery import TelegramDeliveryError, TelegramDeliveryService
 from tests.test_filmography import snapshot
 from tests.test_movie_librarian import FakeTMDB
 
@@ -106,7 +111,45 @@ def test_retry_request_preserves_interrupted_status(download_client):
     telegram.return_value = TELEGRAM_SUCCESS
     response = client.post(f"{REQUESTS}/by-tmdb", json={"tmdbMovieIds": [264660]})
     assert response.status_code == 201
+    assert client.post(f"{REQUESTS}/by-tmdb", json={"tmdbMovieIds": [264660]}).status_code == 201
+    assert telegram.call_count == 2
     assert client.get("/api/movies/4").json()["availability"] == "interrupted"
+
+
+def test_active_request_is_reused_after_restart_and_in_batch(download_client):
+    client, telegram = download_client
+    telegram.side_effect = [TELEGRAM_SUCCESS, {"ok": True, "result": {"message_id": 102}}]
+    url = f"{REQUESTS}/by-tmdb"
+    first = client.post(url, json={"tmdbMovieIds": [335984]})
+    assert first.status_code == 201
+    original = first.json()[0]["downloadRequest"]
+
+    with TestClient(create_app(client.app.state.movie_repository.database.path)) as restarted:
+        assert restarted.get(REQUESTS).json() == [original]
+        repeated = restarted.post(url, json={"tmdbMovieIds": [335984]})
+        assert repeated.status_code == 201
+        assert repeated.json()[0]["downloadRequest"] == original
+        telegram.assert_called_once()
+        batch = restarted.post(url, json={"tmdbMovieIds": [329865, 335984], "preferPosters": True})
+        assert batch.status_code == 201
+        assert [item["downloadRequest"]["telegramMessageId"] for item in batch.json()] == [102, 101]
+        assert not restarted.app.state.movie_repository.get_download_attempts([335984, 329865])
+    assert telegram.call_count == 2
+
+
+@pytest.mark.parametrize("status", ["completed", "cancelled"])
+def test_historical_request_does_not_block_a_new_request(download_client, status):
+    client, telegram = download_client
+    telegram.return_value = TELEGRAM_SUCCESS
+    url = f"{REQUESTS}/by-tmdb"
+    payload = {"tmdbMovieIds": [335984]}
+    assert client.post(url, json=payload).status_code == 201
+    repository = client.app.state.movie_repository
+    with closing(repository.database.connect()) as connection, connection:
+        connection.execute("UPDATE movie_download_requests SET status = ?", (status,))
+    assert client.get(REQUESTS).json() == []
+    assert client.post(url, json=payload).status_code == 201
+    assert telegram.call_count == 2
 
 
 @pytest.mark.parametrize("size", [1, 5])
@@ -289,6 +332,212 @@ def test_existing_movie_request_works_without_tmdb(download_client):
     after = snapshot(database)
     assert after[0] == {**before[0], "movie_download_requests": 1}
     assert tuple(row for row in after[1] if not row.startswith('INSERT INTO "movie_download_requests"')) == before[1]
+
+
+@pytest.mark.parametrize("tmdb_ids, failure_at", [
+    ([335984], 1), ([335984, 329865], 1), ([335984, 329865], 2),
+])
+def test_retry_saves_confirmed_receipts_without_resending(
+    download_client, monkeypatch, caplog, tmdb_ids, failure_at,
+):
+    client, telegram = download_client
+    repository = client.app.state.movie_repository
+    create_request = repository.create_download_request
+
+    def reply(_token, method, _payload):
+        if method == "sendMediaGroup":
+            return {"ok": True, "result": [{"message_id": 101}, {"message_id": 102}]}
+        return TELEGRAM_SUCCESS
+
+    def fail_then_save(**kwargs):
+        if create_mock.call_count == failure_at:
+            raise OperationalError("private fixture text")
+        return create_request(**kwargs)
+
+    telegram.side_effect = reply
+    create_mock = Mock(side_effect=fail_then_save)
+    monkeypatch.setattr(repository, "create_download_request", create_mock)
+    payload = {"tmdbMovieIds": tmdb_ids, "preferPosters": True}
+
+    failed = client.post(f"{REQUESTS}/by-tmdb", json=payload)
+
+    assert failed.status_code == 503
+    assert "Telegram подтвердил доставку" in failed.json()["detail"]
+    assert "private fixture text" not in failed.text + caplog.text
+    calls_after_delivery = telegram.call_count
+    assert calls_after_delivery > 0
+    assert len(client.get(REQUESTS).json()) == failure_at - 1
+
+    retry = client.post(f"{REQUESTS}/by-tmdb", json=payload)
+
+    assert retry.status_code == 201
+    assert telegram.call_count == calls_after_delivery
+    assert [item["movie"]["tmdbId"] for item in retry.json()] == tmdb_ids
+    assert [item["downloadRequest"]["telegramMessageId"] for item in retry.json()] == [101, 102][:len(tmdb_ids)]
+    assert len(client.get(REQUESTS).json()) == len(tmdb_ids)
+
+
+def test_storage_failure_after_delivery_blocks_resend_after_restart(download_client, monkeypatch):
+    client, telegram = download_client
+    repository = client.app.state.movie_repository
+    payload = {"tmdbMovieIds": [335984]}
+
+    def confirm_delivery(*_args):
+        assert repository.get_download_attempts([335984])[335984].local_movie_id == 1
+        return TELEGRAM_SUCCESS
+
+    telegram.side_effect = confirm_delivery
+    monkeypatch.setattr(repository, "create_download_request", Mock(side_effect=OperationalError("failed write")))
+    assert client.post(f"{REQUESTS}/by-tmdb", json=payload).status_code == 503
+
+    with TestClient(create_app(repository.database.path)) as restarted:
+        review = restarted.post(f"{REQUESTS}/by-tmdb", json={"tmdbMovieIds": [329865, 335984]})
+        assert review.status_code == 409
+        assert "Проверьте Telegram" in review.json()["detail"]["message"]
+        [item] = review.json()["detail"]["reviewRequired"]
+        assert item == {
+            "tmdbMovieId": 335984, "cl": "CL-000001",
+            "token": repository.get_download_attempts([335984])[335984].token,
+        }
+        assert restarted.get(REQUESTS).json() == []
+    telegram.assert_called_once()
+    assert list(repository.get_download_attempts([335984, 329865])) == [335984]
+
+
+@pytest.mark.parametrize("decision, received_id, sends", [("found", None, 0), ("resend", 101, 1)])
+def test_manual_review_is_single_use_and_scoped_to_the_attempt(download_client, decision, received_id, sends):
+    client, telegram = download_client
+    repository = client.app.state.movie_repository
+    telegram.return_value = TELEGRAM_SUCCESS
+    url = f"{REQUESTS}/335984/review"
+    assert repository.begin_download_attempts({335984: 1, 329865: 2}) == ({}, {})
+    token = repository.get_download_attempts([335984])[335984].token
+    payload = {"token": token, "decision": decision}
+
+    outcome = client.post(url, json=payload)
+
+    assert outcome.status_code == 200, outcome.text
+    assert outcome.json()["downloadRequest"]["telegramMessageId"] == received_id
+    assert telegram.call_count == sends
+    assert list(repository.get_download_attempts([335984, 329865])) == [329865]
+    assert client.post(url, json=payload).status_code == 409
+
+    with closing(repository.database.connect()) as connection, connection:
+        connection.execute("UPDATE movie_download_requests SET status = 'cancelled' WHERE tmdb_movie_id = 335984")
+    assert repository.begin_download_attempts({335984: 1}) == ({}, {})
+    assert client.post(url, json=payload).status_code == 409
+    assert telegram.call_count == sends
+
+
+def test_failed_manual_confirmation_keeps_the_attempt(download_client):
+    client, telegram = download_client
+    repository = client.app.state.movie_repository
+    repository.begin_download_attempts({335984: 1})
+    attempt = repository.get_download_attempts([335984])[335984]
+    with closing(repository.database.connect()) as connection:
+        connection.executescript("""
+            CREATE TRIGGER force_request_failure BEFORE INSERT ON movie_download_requests
+            BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;
+        """)
+
+    response = client.post(f"{REQUESTS}/335984/review", json={"token": attempt.token, "decision": "found"})
+
+    assert response.status_code == 503
+    assert repository.get_download_attempts([335984]) == {335984: attempt}
+    telegram.assert_not_called()
+
+
+def test_failed_attempt_registration_does_not_send(download_client, monkeypatch):
+    client, telegram = download_client
+    repository = client.app.state.movie_repository
+    monkeypatch.setattr(repository, "begin_download_attempts", Mock(side_effect=OperationalError("failed write")))
+
+    assert client.post(f"{REQUESTS}/by-tmdb", json={"tmdbMovieIds": [335984]}).status_code == 503
+
+    telegram.assert_not_called()
+    assert repository.get_download_attempts([335984]) == {}
+
+
+def test_uncertain_telegram_error_requires_verification(download_client):
+    client, telegram = download_client
+    telegram.side_effect = TelegramDeliveryError("unknown delivery")
+    payload = {"tmdbMovieIds": [335984]}
+
+    assert client.post(f"{REQUESTS}/by-tmdb", json=payload).status_code == 502
+    assert client.post(f"{REQUESTS}/by-tmdb", json=payload).status_code == 409
+    telegram.assert_called_once()
+
+
+def test_claiming_group_is_atomic_across_repository_instances(download_client):
+    client, _ = download_client
+    repository = client.app.state.movie_repository
+    other = MovieRepository(repository.database)
+    claims = {335984: 1, 329865: 2}
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda repo: repo.begin_download_attempts(claims), [repository, other]))
+
+    current = other.get_download_attempts(list(claims))
+    assert ({}, {}) in results and (current, {}) in results
+    assert {tmdb_id: attempt.local_movie_id for tmdb_id, attempt in current.items()} == claims
+
+
+def test_download_attempt_migration_preserves_requests_on_sqlite_copy(tmp_path, monkeypatch):
+    old_migrations = tmp_path / "v17"
+    old_migrations.mkdir()
+    for migration in SQL_DIR.glob("*.sql"):
+        if int(migration.name[:3]) <= 17:
+            copyfile(migration, old_migrations / migration.name)
+    source = MovieDatabase(tmp_path / "original.db")
+    with monkeypatch.context() as context:
+        context.setattr("app.database.SQL_DIR", old_migrations)
+        source.initialize()
+    source.seed(SEED)
+    original = MovieRepository(source).create_download_request(
+        tmdb_movie_id=335984, local_movie_id=1, title="Fixture", telegram_message_id=100,
+    )
+    with source.connect() as connection:
+        connection.execute("INSERT INTO movie_download_attempts VALUES (329865, 2)")
+    upgraded = MovieDatabase(tmp_path / "copy.db")
+    with closing(connect(source.path)) as before, closing(connect(upgraded.path)) as after:
+        before.backup(after)
+
+    upgraded.initialize()
+    upgraded.initialize()
+
+    touched = MovieRepository(upgraded)
+    assert touched.list_download_requests() == [original]
+    migrated = touched.get_download_attempts([335984, 329865])
+    assert list(migrated) == [329865]
+    assert migrated[329865].local_movie_id == 2 and len(migrated[329865].token) == 32
+    with closing(source.connect()) as before, closing(upgraded.connect()) as after:
+        assert before.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 17
+        assert after.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 19
+        assert before.execute("SELECT * FROM movie_genres ORDER BY movie_id, genre_id").fetchall() == (
+            after.execute("SELECT * FROM movie_genres ORDER BY movie_id, genre_id").fetchall()
+        )
+        assert not after.execute("PRAGMA foreign_key_check").fetchall()
+    [genre_backup] = tmp_path.glob("copy.db.pre-019-*.bak")
+    with closing(connect(genre_backup)) as backup:
+        assert backup.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 18
+
+
+@pytest.mark.parametrize("upstream_status, status, message", [
+    (403, 502, "Проверьте ключ TMDB"),
+    (404, 404, "Фильм не найден в TMDB"),
+])
+def test_download_distinguishes_tmdb_access_and_missing_movie(
+    download_client, download_tmdb, upstream_status, status, message,
+):
+    client, telegram = download_client
+    download_tmdb.get_movie_details.side_effect = TMDBAPIError("private fixture text", status_code=upstream_status)
+
+    response = client.post(f"{REQUESTS}/by-tmdb", json={"tmdbMovieIds": [758866]})
+
+    assert response.status_code == status
+    assert message in response.json()["detail"]
+    assert "private fixture text" not in response.text
+    telegram.assert_not_called()
 
 
 def test_retry_after_telegram_refusal_reuses_new_movie_and_cl_id(download_client, download_tmdb):

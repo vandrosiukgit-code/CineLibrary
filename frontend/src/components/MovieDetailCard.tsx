@@ -1,5 +1,6 @@
 import type { Ref } from 'react'
-import type { MovieView, TasteTagDefinition } from '../data/movieApi'
+import type { DownloadReviewDecision, DownloadReviewItem, MovieView, TasteTagDefinition } from '../data/movieApi'
+import { DownloadReviewActions, type DownloadFeedback } from './DownloadReviewActions'
 import type { MovieCredit } from '../data/movieCatalog'
 
 import type { FilmographyWork } from '../data/personApi'
@@ -22,8 +23,14 @@ interface CommonProps {
   actions: {
     onClose: () => void
     onEnlargePoster: (src: string, alt: string) => void
+    onRequestDownload: (tmdbId: number) => void
+    onDownloadReview: (attempt: DownloadReviewItem, decision: DownloadReviewDecision) => void
   }
   closeButtonRef: Ref<HTMLButtonElement>
+  requestDownload: 'enabled' | 'disabled' | 'hidden'
+  downloadPending: boolean
+  downloadRequested: boolean
+  downloadResult?: DownloadFeedback
 }
 
 type MovieDetailCardProps = CommonProps & ({
@@ -33,14 +40,10 @@ type MovieDetailCardProps = CommonProps & ({
   config: {
     availabilityLabel: string | null
     showPersonalImpressions: boolean
-    requestDownload: 'enabled' | 'disabled' | 'hidden'
   }
   actions: CommonProps['actions'] & {
     onOpenPerson: (person: MovieCredit) => void
-    onRequestDownload: (tmdbId: number) => void
   }
-  downloadPending: boolean
-  downloadResult?: boolean
   editor: PersonalEditor
 } | {
   profile: 'filmography'
@@ -64,7 +67,7 @@ export function MovieDetailCard(props: MovieDetailCardProps) {
     overview: props.work.overview,
   }
   const { poster } = movie
-  const movieTmdbId = catalog?.movie.tmdbId ?? null
+  const movieTmdbId = work?.tmdbMovieId ?? catalog?.movie.tmdbId ?? null
   const isSeries = (work?.mediaType ?? catalog?.movie.mediaType) === 'tv'
   const workLabel = isSeries ? 'сериале' : 'фильме'
 
@@ -173,31 +176,42 @@ export function MovieDetailCard(props: MovieDetailCardProps) {
                 )}
               </div>
             )}
-            {catalog && catalog.config.requestDownload !== 'hidden' && movieTmdbId !== null && (
+            {!isSeries && movieTmdbId === null && catalog?.movie.availability !== 'available' && (
+              <div className="movie-modal-download">Загрузка недоступна. У фильма нет идентификатора TMDB.</div>
+            )}
+            {props.requestDownload !== 'hidden' && movieTmdbId !== null && (
               <div className="movie-modal-download">
-                <button
+                {props.downloadResult?.review ? (
+                  <DownloadReviewActions attempt={props.downloadResult.review}
+                    disabled={props.requestDownload !== 'enabled'} onReview={actions.onDownloadReview} />
+                ) : !props.downloadRequested && <button
                   type="button"
                   className="movie-download-button"
-                  disabled={catalog.config.requestDownload !== 'enabled'}
-                  onClick={() => catalog.actions.onRequestDownload(movieTmdbId)}
+                  disabled={props.requestDownload !== 'enabled'}
+                  onClick={() => actions.onRequestDownload(movieTmdbId)}
                 >
-                  {catalog.downloadPending
+                  {props.downloadPending
                     ? 'Отправляем…'
-                    : catalog.movie.availability === 'interrupted' ? 'Повторить заявку' : 'Запросить загрузку'}
-                </button>
-                {catalog.downloadResult === false && (
-                  <span className="movie-download-error" role="alert">
-                    Не удалось отправить запрос на загрузку. Попробуйте ещё раз.
+                    : catalog?.movie.availability === 'interrupted' ? 'Повторить заявку' : 'Запросить загрузку'}
+                </button>}
+                {props.downloadRequested && !props.downloadResult?.review && props.downloadResult?.error !== null
+                  && <span role="status">Заявка уже оформлена.</span>}
+                {props.requestDownload === 'disabled' && (!props.downloadRequested || props.downloadResult?.review)
+                  && (!props.downloadPending || props.downloadResult?.review) && (
+                  <span role="status">
+                    {props.downloadPending ? 'Обрабатываем заявку…' : 'Дождитесь завершения заявки на другой фильм.'}
                   </span>
                 )}
-                {catalog.downloadResult === true && <span role="status">Запрос отправлен в Telegram.</span>}
-              </div>
-            )}
-            {work && (
-              <div className="movie-modal-download">
-                <button type="button" className="movie-download-button" disabled>
-                  Запросить загрузку
-                </button>
+                {props.downloadResult?.error && (
+                  <span className="movie-download-error" role="alert">
+                    {props.downloadResult.error}
+                  </span>
+                )}
+                {props.downloadResult?.error === null && (
+                  <span role="status">
+                    {props.downloadResult.confirmedManually ? 'Заявка отмечена как отправленная.' : 'Запрос отправлен в Telegram.'}
+                  </span>
+                )}
               </div>
             )}
           </div>

@@ -9,6 +9,11 @@ from app.schemas.movies import AvailabilityStatus
 FilmographyMediaType = Literal["movie", "tv"]
 
 
+class FilmographyGenreRead(BaseModel):
+    name: str
+    tmdb_id: int | None = Field(default=None, serialization_alias="tmdbId")
+
+
 class FilmographyWorkRead(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -21,6 +26,7 @@ class FilmographyWorkRead(BaseModel):
     vote_average: float | None = Field(serialization_alias="voteAverage")
     overview: str | None = None
     genres: list[str] = Field(default_factory=list)
+    genre_details: list[FilmographyGenreRead] = Field(default_factory=list, serialization_alias="genreDetails")
 
 
 class PersonFilmographyRead(FilmographyWorkRead):

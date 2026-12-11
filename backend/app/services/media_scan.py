@@ -14,6 +14,7 @@ VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".ts", ".m2t
 OPTICAL_DIRECTORIES = {"video_ts": "dvd", "bdmv": "bluray"}
 DOWNLOAD_SUFFIX = ".!qb"
 COPY_NAME = re.compile(r"(.+) - (.+) \(([1-9][0-9]{3})\) \[(CL-(?:[0-9]{6}|[1-9][0-9]{6,}))\]")
+DVD_DISC_NAME = re.compile(r"Disc 0*[1-9][0-9]*", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,7 @@ def scan_media(
             except OSError as error:
                 result.errors[str(path)] = str(error)
 
-    def scan_optical(directory: Path, kind: str) -> None:
+    def optical_status(directory: Path, kind: str) -> Literal["available", "downloading", "unknown"]:
         errors_before = len(result.errors)
         stack = [directory]
         files = set()
@@ -110,15 +111,41 @@ def scan_media(
                 elif stat.S_ISREG(mode):
                     files.add(path.relative_to(directory).as_posix().casefold())
         if len(result.errors) != errors_before:
+            return "unknown"
+        if any(name.endswith(DOWNLOAD_SUFFIX) for name in files):
+            return "downloading"
+        if kind == "dvd":
+            has_vob = any(name.startswith("video_ts/") and name.endswith(".vob") for name in files)
+            return "available" if "video_ts/video_ts.ifo" in files and has_vob else "unknown"
+        has_stream = any(name.startswith("bdmv/stream/") and name.endswith(".m2ts") for name in files)
+        return "available" if "bdmv/index.bdmv" in files and has_stream else "unknown"
+
+    def scan_dvd_set(directory: Path, children: list[tuple[Path, int]]) -> bool:
+        if not copy_cl_id(directory.name, "dvd"):
+            return False
+        discs = [path for path, mode in children if stat.S_ISDIR(mode) and DVD_DISC_NAME.fullmatch(path.name)]
+        if not any(
+            path.name.casefold() == "video_ts" and stat.S_ISDIR(mode)
+            for disc in discs for path, mode in visible(disc)
+        ):
+            return False
+
+        for excluded in exclusions:
+            if excluded.parent == directory and DVD_DISC_NAME.fullmatch(excluded.name):
+                result.errors[str(excluded)] = "Часть оптического диска исключена из проверки"
+        for skipped in map(Path, result.skipped_links):
+            if skipped.parent == directory and DVD_DISC_NAME.fullmatch(skipped.name):
+                result.errors[str(skipped)] = "Часть оптического диска доступна только по ссылке"
+
+        statuses = [optical_status(disc, "dvd") for disc in discs]
+        if any(Path(path).is_relative_to(directory) for path in result.errors):
             status = "unknown"
-        elif any(name.endswith(DOWNLOAD_SUFFIX) for name in files):
+        elif "downloading" in statuses:
             status = "downloading"
-        elif kind == "dvd":
-            status = "available" if "video_ts/video_ts.ifo" in files and any(name.startswith("video_ts/") and name.endswith(".vob") for name in files) else "unknown"
         else:
-            has_stream = any(name.startswith("bdmv/stream/") and name.endswith(".m2ts") for name in files)
-            status = "available" if "bdmv/index.bdmv" in files and has_stream else "unknown"
-        add(directory, kind, status)
+            status = "available" if all(status == "available" for status in statuses) else "unknown"
+        add(directory, "dvd", status)
+        return True
 
     stack = [root]
     while stack:
@@ -127,7 +154,10 @@ def scan_media(
         markers = [OPTICAL_DIRECTORIES[path.name.casefold()] for path, mode in children
                    if stat.S_ISDIR(mode) and path.name.casefold() in OPTICAL_DIRECTORIES]
         if markers:
-            scan_optical(directory, markers[0])
+            kind = markers[0]
+            add(directory, kind, optical_status(directory, kind))
+            continue
+        if scan_dvd_set(directory, children):
             continue
         for path, mode in children:
             checkpoint()

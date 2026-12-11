@@ -1,6 +1,10 @@
 import { useRef, useState } from 'react'
-import { DownloadDeliveryError, requestMoviesByTmdb, type MovieView } from '../data/movieApi'
+import {
+  DownloadDeliveryError, hasBlockingDownloadRequest, requestMoviesByTmdb, reviewDownload,
+  type DownloadReviewDecision, type DownloadReviewItem, type MovieView,
+} from '../data/movieApi'
 import type { RecommendationResponse, TemporaryRecommendation } from '../data/recommendationApi'
+import { DownloadReviewActions } from './DownloadReviewActions'
 
 const MAX_DOWNLOAD_SELECTION = 5
 
@@ -8,6 +12,8 @@ interface Props {
   result: RecommendationResponse
   requestedCount: number
   knownMovies: MovieView[]
+  activeDownloadIds: ReadonlySet<number>
+  onDownloadsConfirmed: (ids: number[]) => void
   onBack: () => void
 }
 
@@ -61,11 +67,12 @@ function FitBreakdown({ recommendation }: { recommendation: TemporaryRecommendat
   )
 }
 
-export function RecommendationResults({ result, requestedCount, knownMovies, onBack }: Props) {
+export function RecommendationResults({ result, requestedCount, knownMovies, activeDownloadIds, onDownloadsConfirmed, onBack }: Props) {
   const [selected, setSelected] = useState<number[]>([])
   const [isSending, setIsSending] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
+  const [reviews, setReviews] = useState<DownloadReviewItem[]>([])
   const sending = useRef(false)
   const ranked = result.movies.filter((item) => !item.breakdown?.chefPick)
   const chefPicks = result.movies.filter((item) => item.breakdown?.chefPick)
@@ -73,29 +80,67 @@ export function RecommendationResults({ result, requestedCount, knownMovies, onB
   const requestId = (item: TemporaryRecommendation) =>
     item.tmdbId ?? item.movie?.tmdbId ?? knownMovies.find((movie) => movie.id === item.existingMovieId)?.tmdbId
 
-  const canRequest = (item: TemporaryRecommendation) =>
-    (item.status === 'draft_ready' || item.status === 'already_exists')
-    && item.mediaType !== 'tv'
-    && requestId(item) != null
-    && item.canRequestDownload !== false
-    && !knownMovies.some((movie) => movie.id === item.existingMovieId && movie.availability === 'available')
+  const downloadUnavailableReason = (item: TemporaryRecommendation) => {
+    const availability = knownMovies.find((movie) => movie.id === item.existingMovieId)?.availability ?? item.availability
+    if (availability === 'available') return 'Фильм уже на диске.'
+    const tmdbId = requestId(item)
+    if (tmdbId == null) return 'У фильма нет идентификатора TMDB.'
+    if (hasBlockingDownloadRequest(activeDownloadIds, tmdbId, availability)) return 'Заявка уже оформлена.'
+    if (item.status !== 'draft_ready' && item.status !== 'already_exists') {
+      return 'Подготовка карточки фильма не завершена.'
+    }
+    return item.canRequestDownload === false ? 'Для этого фильма загрузка недоступна.' : null
+  }
+
+  const canRequest = (item: TemporaryRecommendation) => item.mediaType !== 'tv' && downloadUnavailableReason(item) === null
+  const requestableIds = new Set(result.movies.filter(canRequest).map(requestId))
+  const selectedIds = selected.filter((id) => requestableIds.has(id))
+  const selectionNeedsReview = selectedIds.some((id) => reviews.some(({ tmdbMovieId }) => tmdbMovieId === id))
 
   const send = async (ids: number[]) => {
-    if (sending.current || !ids.length || ids.length > MAX_DOWNLOAD_SELECTION) return
+    if (sending.current || selectionNeedsReview || !ids.length || ids.length > MAX_DOWNLOAD_SELECTION) return
     sending.current = true
     setIsSending(true)
     setNotice('')
     setError('')
     try {
-      await requestMoviesByTmdb(ids, { preferPosters: true })
-      setSelected((current) => current.filter((id) => !ids.includes(id)))
-      setNotice(ids.length === 1 ? 'Заявка отправлена в Telegram.' : `Заявка на ${ids.length} фильмов отправлена в Telegram.`)
+      const confirmed = await requestMoviesByTmdb(ids, { preferPosters: true })
+      const delivered = confirmed.map(({ downloadRequest }) => downloadRequest.tmdbMovieId)
+      onDownloadsConfirmed(delivered)
+      setSelected((current) => current.filter((id) => !delivered.includes(id)))
+      setNotice(delivered.length === 1 ? 'Заявка оформлена.' : `Оформлено заявок: ${delivered.length}.`)
     } catch (cause) {
-      if (cause instanceof DownloadDeliveryError && cause.deliveredTmdbIds.length) {
-        const delivered = cause.deliveredTmdbIds
+      if (cause instanceof DownloadDeliveryError) {
+        const { deliveredTmdbIds: delivered, reviewRequired } = cause
+        if (delivered.length > 0) onDownloadsConfirmed(delivered)
         setSelected((current) => current.filter((id) => !delivered.includes(id)))
+        setReviews((current) => [...current.filter(({ tmdbMovieId }) => !ids.includes(tmdbMovieId)), ...reviewRequired])
       }
       setError(cause instanceof Error ? cause.message : 'Не удалось отправить заявку.')
+    } finally {
+      sending.current = false
+      setIsSending(false)
+    }
+  }
+
+  const resolveReview = async (attempt: DownloadReviewItem, decision: DownloadReviewDecision) => {
+    if (sending.current) return
+    sending.current = true
+    setIsSending(true)
+    setNotice('')
+    setError('')
+    try {
+      const confirmed = await reviewDownload(attempt, decision, true)
+      onDownloadsConfirmed([confirmed.downloadRequest.tmdbMovieId])
+      setSelected((current) => current.filter((id) => id !== attempt.tmdbMovieId))
+      setReviews((current) => current.filter((item) => item.tmdbMovieId !== attempt.tmdbMovieId))
+      setNotice(decision === 'found' ? 'Заявка отмечена как отправленная.' : 'Заявка отправлена в Telegram.')
+    } catch (cause) {
+      setReviews((current) => [
+        ...current.filter((item) => item.tmdbMovieId !== attempt.tmdbMovieId),
+        ...(cause instanceof DownloadDeliveryError ? cause.reviewRequired : []),
+      ])
+      setError(cause instanceof DownloadDeliveryError ? cause.message : 'Не удалось обработать заявку. Попробуйте ещё раз.')
     } finally {
       sending.current = false
       setIsSending(false)
@@ -111,6 +156,8 @@ export function RecommendationResults({ result, requestedCount, knownMovies, onB
     const genres = work?.genres ?? movie?.genres.map((genre) => genre.displayName) ?? localMovie?.genres ?? []
     const tmdbId = requestId(recommendation)
     const checked = tmdbId != null && selected.includes(tmdbId)
+    const review = reviews.find((item) => item.tmdbMovieId === tmdbId)
+    const unavailableReason = recommendation.mediaType === 'tv' ? null : downloadUnavailableReason(recommendation)
     return (
       <article key={id}>
         {poster ? <img src={poster} alt={suggestion.title} /> : <div className="temporary-poster-fallback">Нет постера</div>}
@@ -121,19 +168,20 @@ export function RecommendationResults({ result, requestedCount, knownMovies, onB
               <p>{[recommendation.mediaType === 'tv' ? 'Сериал' : null, year || 'Год неизвестен', ...genres]
                 .filter(Boolean).join(' · ')}</p>
             </div>
-            {tmdbId != null && canRequest(recommendation) && (
+            {recommendation.mediaType !== 'tv' && tmdbId != null && unavailableReason === null && (
               <label className="recommendation-select-movie">
                 <input
                   type="checkbox"
                   aria-label={`Выбрать ${suggestion.title}`}
                   checked={checked}
-                  disabled={isSending || (!checked && selected.length >= MAX_DOWNLOAD_SELECTION)}
+                  disabled={isSending || (!checked && selectedIds.length >= MAX_DOWNLOAD_SELECTION)}
                   onChange={(event) => {
                     const select = event.target.checked
                     setSelected((current) => {
                       if (!select) return current.filter((value) => value !== tmdbId)
-                      if (current.length >= MAX_DOWNLOAD_SELECTION || current.includes(tmdbId)) return current
-                      return [...current, tmdbId]
+                      const available = current.filter((id) => requestableIds.has(id))
+                      if (available.length >= MAX_DOWNLOAD_SELECTION || available.includes(tmdbId)) return current
+                      return [...available, tmdbId]
                     })
                   }}
                 />
@@ -141,6 +189,8 @@ export function RecommendationResults({ result, requestedCount, knownMovies, onB
               </label>
             )}
           </div>
+          {unavailableReason && <p>{unavailableReason}</p>}
+          {review && <DownloadReviewActions attempt={review} disabled={isSending} onReview={resolveReview} />}
           <FitBreakdown recommendation={recommendation} />
           {overview && <p>{overview}</p>}
           {recommendation.people.length > 0 && (
@@ -175,19 +225,23 @@ export function RecommendationResults({ result, requestedCount, knownMovies, onB
           {chefPicks.map(renderCard)}
         </section>
       )}
-      {(notice || error) && (
+      {(notice || error || selectionNeedsReview) && (
         <div className="recommendation-download-feedback">
           {notice && <p role="status">{notice}</p>}
           {error && <p className="configurator-error" role="alert">{error}</p>}
+          {selectionNeedsReview && !isSending && (
+            <p role="status">Уточните результат предыдущей заявки или снимите выбор с этого фильма.</p>
+          )}
         </div>
       )}
       <div className="configurator-actions">
         <button type="button" className="configurator-secondary" disabled={isSending} onClick={onBack}>
           Вернуться к сводке
         </button>
-        {result.movies.some(canRequest) && (
-          <button type="button" className="configurator-primary" disabled={isSending || selected.length === 0} onClick={() => void send(selected)}>
-            {isSending ? 'Отправляем…' : `Запросить загрузку · ${selected.length} из ${MAX_DOWNLOAD_SELECTION}`}
+        {requestableIds.size > 0 && (
+          <button type="button" className="configurator-primary"
+            disabled={isSending || selectionNeedsReview || selectedIds.length === 0} onClick={() => void send(selectedIds)}>
+            {isSending ? 'Отправляем…' : `Запросить загрузку · ${selectedIds.length} из ${MAX_DOWNLOAD_SELECTION}`}
           </button>
         )}
       </div>

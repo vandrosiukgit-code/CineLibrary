@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Callable
 
-from app.clients.replicate_gemini import ReplicateGeminiClient
+from app.clients.replicate import ReplicateClient
 from app.clients.tmdb import TMDBClient
 
 
@@ -35,7 +35,7 @@ INTEGRATIONS = {
         "https://replicate.com/docs/reference/http",
         "https://replicate.com/docs/topics/security/api-tokens",
         "inference", "replicate_api_token", "REPLICATE_API_TOKEN",
-        lambda token: ReplicateGeminiClient(token, timeout=10).check_access(),
+        lambda token: ReplicateClient(token, timeout=10).check_access(),
     ),
     "tmdb": Integration(
         "TMDB", "Источник данных о фильмах, сериалах и людях", "Read Access Token",

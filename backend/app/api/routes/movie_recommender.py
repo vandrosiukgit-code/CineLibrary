@@ -8,10 +8,12 @@ from app.agents.movie_recommender import (
     MovieRecommender,
     MovieRecommenderOutputError,
 )
-from app.clients.replicate_gemini import (
+from app.clients.replicate import (
+    MINI_MODEL,
+    NANO_MODEL,
     ReplicateAPIError,
     ReplicateConfigurationError,
-    ReplicateGeminiClient,
+    ReplicateClient,
 )
 from app.clients.tmdb import TMDBAPIError, TMDBClient, TMDBConfigurationError
 from app.repositories.movies import tmdb_source_types
@@ -40,7 +42,9 @@ from app.services.telegram_delivery import (
     TelegramConfigurationError,
     TelegramDeliveryError,
 )
-from app.services.movie_download import MovieDownloadService, PartialMovieDownloadError
+from app.services.movie_download import (
+    MovieDownloadReviewRequired, MovieDownloadStorageError, PartialMovieDownloadError,
+)
 
 
 router = APIRouter(prefix="/api/agents/movie-recommender", tags=["agents"])
@@ -141,10 +145,7 @@ def build_promotion_service(request: Request) -> RecommendationPromotionService:
     return RecommendationPromotionService(
         movies=request.app.state.movie_repository,
         sessions=request.app.state.recommendation_sessions,
-        downloads=MovieDownloadService(
-            movies=request.app.state.movie_repository,
-            telegram=request.app.state.telegram_delivery,
-        ),
+        downloads=request.app.state.movie_downloads,
     )
 
 
@@ -153,12 +154,12 @@ def build_recommender(
     *,
     cancelled=None,
 ) -> MovieRecommender:
-    brain = ReplicateGeminiClient.from_environment()
+    brain = ReplicateClient.from_environment(model=MINI_MODEL)
     tmdb = TMDBClient.from_environment()
     movies = request.app.state.movie_repository
     movie_dna = MovieDNAService.from_database(movies.database)
     librarian = MovieLibrarian(
-        brain=brain,
+        brain=ReplicateClient.from_environment(model=NANO_MODEL),
         tmdb=tmdb,
         repository=movies,
         mode="recommendation",
@@ -213,7 +214,7 @@ def start_recommendation_job(
                 return existing
         genre_names, reference_works, possible_types = validate_request(payload, request)
         # Validate credentials before returning a job ID.
-        ReplicateGeminiClient.from_environment()
+        ReplicateClient.from_environment(model=MINI_MODEL)
         TMDBClient.from_environment()
     except (ReplicateConfigurationError, TMDBConfigurationError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
@@ -276,11 +277,15 @@ def promote_recommendation(
         return service.promote(session_id, payload.recommendation_id)
     except RecommendationSessionNotFoundError as error:
         raise HTTPException(status_code=404, detail="Recommendation not found") from error
-    except (TMDBConfigurationError, TelegramConfigurationError) as error:
+    except (TMDBConfigurationError, TelegramConfigurationError, MovieDownloadStorageError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+    except MovieDownloadReviewRequired as error:
+        raise HTTPException(status_code=409, detail=error.detail) from error
     except TelegramDeliveryError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
-    except (RecommendationPromotionError, TMDBAPIError) as error:
+    except TMDBAPIError as error:
+        raise HTTPException(status_code=409, detail=error.user_message) from error
+    except RecommendationPromotionError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
@@ -301,13 +306,17 @@ def promote_recommendations(
         return {"results": results}
     except RecommendationSessionNotFoundError as error:
         raise HTTPException(status_code=404, detail="Recommendation not found") from error
-    except (TMDBConfigurationError, TelegramConfigurationError) as error:
+    except (TMDBConfigurationError, TelegramConfigurationError, MovieDownloadStorageError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+    except MovieDownloadReviewRequired as error:
+        raise HTTPException(status_code=409, detail=error.detail) from error
     except PartialMovieDownloadError as error:
         raise HTTPException(status_code=502, detail={
             "message": str(error), "deliveredTmdbIds": error.delivered_tmdb_ids,
         }) from error
     except TelegramDeliveryError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
-    except (RecommendationPromotionError, TMDBAPIError) as error:
+    except TMDBAPIError as error:
+        raise HTTPException(status_code=409, detail=error.user_message) from error
+    except RecommendationPromotionError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error

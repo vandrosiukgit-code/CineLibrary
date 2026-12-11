@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+logger = logging.getLogger(__name__)
+NANO_MODEL = "openai/gpt-5-nano"
+MINI_MODEL = "openai/gpt-5-mini"
 
 
 class ReplicateConfigurationError(RuntimeError):
@@ -16,36 +21,29 @@ class ReplicateAPIError(RuntimeError):
     pass
 
 
-class ReplicateGeminiClient:
+class ReplicateClient:
     def __init__(
         self,
         api_token: str,
         *,
-        model: str = "google/gemini-3-flash",
+        model: str = NANO_MODEL,
         base_url: str = "https://api.replicate.com/v1",
         timeout: float = 180,
-        thinking_level: str = "low",
     ) -> None:
         if not api_token.strip():
             raise ReplicateConfigurationError("REPLICATE_API_TOKEN is not configured")
-        if thinking_level not in {"none", "low", "high"}:
-            raise ReplicateConfigurationError(
-                "GEMINI_THINKING_LEVEL must be none, low or high"
-            )
         self.api_token = api_token
         self.model = model.strip("/")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
-        self.thinking_level = thinking_level
 
     @classmethod
-    def from_environment(cls) -> "ReplicateGeminiClient":
+    def from_environment(cls, *, model: str) -> "ReplicateClient":
         return cls(
             os.getenv("REPLICATE_API_TOKEN", ""),
-            model=os.getenv("REPLICATE_MODEL", "google/gemini-3-flash"),
+            model=model,
             base_url=os.getenv("REPLICATE_BASE_URL", "https://api.replicate.com/v1"),
             timeout=float(os.getenv("REPLICATE_TIMEOUT_SECONDS", "180")),
-            thinking_level=os.getenv("GEMINI_THINKING_LEVEL", "low"),
         )
 
     def next_action(
@@ -54,21 +52,15 @@ class ReplicateGeminiClient:
         movie_input: str,
         history: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        prompt = json.dumps(
+        output = self.generate_text(
+            system_instruction,
             {"movieInput": movie_input, "toolHistory": history},
-            ensure_ascii=False,
+            max_output_tokens=2048,
         )
-        output = self._run(
-            {
-                "prompt": prompt,
-                "system_instruction": system_instruction,
-                "thinking_level": self.thinking_level,
-                "temperature": 0,
-                "top_p": 0.95,
-                "max_output_tokens": 2048,
-            }
-        )
-        return self._parse_action(output)
+        action = self._parse_json(output)
+        if not isinstance(action, dict):
+            raise ReplicateAPIError("Model action must be a JSON object")
+        return action
 
     def check_access(self) -> bool:
         return bool(self._request("GET", f"{self.base_url}/account").get("username"))
@@ -78,12 +70,11 @@ class ReplicateGeminiClient:
         system_instruction: str,
         payload: dict[str, Any],
         *,
-        temperature: float = 0.2,
         max_output_tokens: int = 4096,
     ) -> Any:
         output = self.generate_text(
             system_instruction, payload,
-            temperature=temperature, max_output_tokens=max_output_tokens,
+            max_output_tokens=max_output_tokens,
         )
         return self._parse_json(output)
 
@@ -92,43 +83,64 @@ class ReplicateGeminiClient:
         system_instruction: str,
         payload: dict[str, Any],
         *,
-        temperature: float = 0.2,
         max_output_tokens: int = 4096,
-        thinking_level: str | None = None,
     ) -> str:
         return self._run(
             {
                 "prompt": json.dumps(payload, ensure_ascii=False),
-                "system_instruction": system_instruction,
-                "thinking_level": thinking_level if thinking_level is not None else self.thinking_level,
-                "temperature": temperature,
-                "top_p": 0.95,
-                "max_output_tokens": max_output_tokens,
+                "system_prompt": system_instruction,
+                "reasoning_effort": "minimal",
+                "max_completion_tokens": max_output_tokens,
             }
         )
 
     def _run(self, model_input: dict[str, Any]) -> str:
+        started = time.monotonic()
+        try:
+            output = self._predict(model_input, started + self.timeout)
+            text = self._output_text(output)
+        except ReplicateAPIError as error:
+            logger.warning(
+                "Replicate model=%s elapsed=%.2fs: %s",
+                self.model, time.monotonic() - started, error,
+            )
+            raise
+        logger.info(
+            "Replicate model=%s status=succeeded elapsed=%.2fs",
+            self.model, time.monotonic() - started,
+        )
+        return text
+
+    def _predict(self, model_input: dict[str, Any], deadline: float) -> Any:
         prediction = self._request(
             "POST",
             f"{self.base_url}/models/{self.model}/predictions",
             payload={"input": model_input},
             prefer_wait=True,
+            deadline=deadline,
         )
-        deadline = time.monotonic() + self.timeout
-        while prediction.get("status") not in {"succeeded", "failed", "canceled"}:
-            if time.monotonic() >= deadline:
+        while prediction.get("status") in ("starting", "processing"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise ReplicateAPIError("Replicate prediction timed out")
-            get_url = (prediction.get("urls") or {}).get("get")
-            if not get_url:
+            urls = prediction.get("urls")
+            get_url = urls.get("get") if isinstance(urls, dict) else None
+            if not isinstance(get_url, str) or not get_url:
                 raise ReplicateAPIError("Replicate returned no prediction status URL")
-            time.sleep(0.5)
-            prediction = self._request("GET", get_url)
+            time.sleep(min(0.5, remaining))
+            prediction = self._request("GET", get_url, deadline=deadline)
 
-        if prediction.get("status") != "succeeded":
-            raise ReplicateAPIError("Replicate prediction failed")
-        output = prediction.get("output")
-        if isinstance(output, list):
-            text = "".join(str(item) for item in output)
+        status = prediction.get("status")
+        if status in ("failed", "canceled", "aborted"):
+            raise ReplicateAPIError(f"Replicate prediction ended with status {status}")
+        if status != "succeeded":
+            raise ReplicateAPIError("Replicate returned an unexpected prediction status")
+        return prediction.get("output")
+
+    @staticmethod
+    def _output_text(output: Any) -> str:
+        if isinstance(output, list) and all(isinstance(item, str) for item in output):
+            text = "".join(output)
         elif isinstance(output, str):
             text = output
         else:
@@ -144,6 +156,7 @@ class ReplicateGeminiClient:
         *,
         payload: dict[str, Any] | None = None,
         prefer_wait: bool = False,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         headers = {
             "Authorization": f"Bearer {self.api_token}",
@@ -156,22 +169,26 @@ class ReplicateGeminiClient:
             headers["Content-Type"] = "application/json"
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = Request(url, data=data, headers=headers, method=method)
+        timeout = self.timeout if deadline is None else deadline - time.monotonic()
+        if timeout <= 0:
+            raise ReplicateAPIError("Replicate prediction timed out")
         try:
-            with urlopen(request, timeout=self.timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
+            with urlopen(request, timeout=timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
         except HTTPError as error:
+            reason = " (model or resource is no longer available)" if error.code == 410 else ""
             raise ReplicateAPIError(
-                f"Replicate API returned HTTP {error.code}"
+                f"Replicate API returned HTTP {error.code}{reason}"
             ) from error
-        except (URLError, TimeoutError, json.JSONDecodeError) as error:
+        except TimeoutError as error:
+            raise ReplicateAPIError("Replicate API request timed out") from error
+        except (URLError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ReplicateAPIError("Replicate API request failed") from error
-
-    @staticmethod
-    def _parse_action(output: str) -> dict[str, Any]:
-        action = ReplicateGeminiClient._parse_json(output)
-        if not isinstance(action, dict):
-            raise ReplicateAPIError("Gemini action must be a JSON object")
-        return action
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ReplicateAPIError("Replicate prediction timed out")
+        if not isinstance(result, dict):
+            raise ReplicateAPIError("Replicate returned an unexpected API response")
+        return result
 
     @staticmethod
     def _parse_json(output: str) -> Any:
@@ -182,4 +199,4 @@ class ReplicateGeminiClient:
         try:
             return json.loads(text)
         except json.JSONDecodeError as error:
-            raise ReplicateAPIError("Gemini returned invalid JSON") from error
+            raise ReplicateAPIError("Model returned invalid JSON") from error

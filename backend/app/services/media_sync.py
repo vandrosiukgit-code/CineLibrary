@@ -4,7 +4,7 @@ from pathlib import Path
 from threading import Lock
 
 from app.core.cancellation import OperationCancelled
-from app.repositories.movies import LOCAL_LIBRARY_OWNER_ID, MOVIE_AVAILABILITY_SQL, MovieRepository
+from app.repositories.movies import MOVIE_AVAILABILITY_SQL, MovieRepository
 from app.services.media_scan import MediaCopy, scan_media
 
 
@@ -112,12 +112,10 @@ def sync_media(
             "AND status IN ('available','downloading'))",
             checked((movie_id, movie_id) for movie_id in lost_downloads),
         )
-        counts = dict.fromkeys(("available", "downloading", "interrupted"), 0)
+        counts = dict.fromkeys(("available", "downloading"), 0)
         for row in connection.execute(
             f"""SELECT {MOVIE_AVAILABILITY_SQL} AS availability, COUNT(*) AS count
-                FROM movies m JOIN movie_user_data ud ON ud.movie_id = m.id
-                WHERE ud.library_owner_id = ? GROUP BY availability""",
-            (LOCAL_LIBRARY_OWNER_ID,),
+                FROM movies m GROUP BY availability""",
         ):
             if row["availability"] in counts:
                 counts[row["availability"]] = row["count"]

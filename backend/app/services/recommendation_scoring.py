@@ -174,7 +174,7 @@ def score_recommendation(
 
     if not reference_scores:
         summary = suggestion.reason
-        basis = "Пожелания на сеанс" if has_wishes else "Оценка Gemini по запросу"
+        basis = "Пожелания на сеанс" if has_wishes else "Оценка модели по запросу"
         if has_references:
             matches.append(RecommendationMatch(label="Сравнение с ориентирами", detail="Недостаточно данных для сравнения."))
         if not wish_matches:

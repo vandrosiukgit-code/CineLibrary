@@ -36,7 +36,7 @@ export async function saveMediaSyncSettings(settings: MediaSyncSettings): Promis
   return response.json()
 }
 
-export type MediaSyncStatus = 'available' | 'downloading' | 'interrupted'
+export type MediaSyncStatus = 'available' | 'downloading'
 
 export interface MediaSyncSummary {
   counts: Record<MediaSyncStatus, number>

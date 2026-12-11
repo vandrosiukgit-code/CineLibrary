@@ -20,7 +20,11 @@ class TelegramDeliveryError(RuntimeError):
     pass
 
 
-class TelegramPhotoRejectedError(TelegramDeliveryError):
+class TelegramDeliveryRejectedError(TelegramDeliveryError):
+    pass
+
+
+class TelegramPhotoRejectedError(TelegramDeliveryRejectedError):
     pass
 
 
@@ -284,7 +288,7 @@ class TelegramDeliveryService:
             "link_preview_options": '{"is_disabled":true}',
         })
         if not data.get("ok"):
-            raise TelegramDeliveryError(str(data.get("description", "Telegram отклонил сообщение")))
+            raise TelegramDeliveryRejectedError(str(data.get("description", "Telegram отклонил сообщение")))
         return int(data["result"]["message_id"])
 
     def send_test(self) -> int:
@@ -343,6 +347,8 @@ class TelegramDeliveryService:
             if (method in {"sendPhoto", "sendMediaGroup"}
                     and isinstance(error, HTTPError) and error.code == 400):
                 raise TelegramPhotoRejectedError("Telegram отклонил постер") from error
+            if isinstance(error, HTTPError) and error.code in {400, 401, 403, 404, 429}:
+                raise TelegramDeliveryRejectedError("Telegram отклонил сообщение") from error
             raise TelegramDeliveryError(
                 "Не удалось отправить сообщение в Telegram"
             ) from error

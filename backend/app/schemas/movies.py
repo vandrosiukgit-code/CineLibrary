@@ -14,6 +14,7 @@ class GenreRead(BaseModel):
     id: int
     canonical_name: str = Field(serialization_alias="canonicalName")
     display_name: str = Field(serialization_alias="displayName")
+    tmdb_id: int | None = Field(default=None, serialization_alias="tmdbId")
 
 
 class CreditRead(BaseModel):
@@ -88,6 +89,14 @@ class TMDBDownloadRequestCreate(BaseModel):
     tmdb_movie_ids: list[int] = Field(
         alias="tmdbMovieIds", min_length=1, max_length=20
     )
+    prefer_posters: bool = Field(default=False, alias="preferPosters")
+
+
+class DownloadReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(pattern=r"^[0-9a-f]{32}$")
+    decision: Literal["found", "resend"]
     prefer_posters: bool = Field(default=False, alias="preferPosters")
 
 

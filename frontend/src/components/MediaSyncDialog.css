@@ -1,16 +1,299 @@
-.media-sync-dialog {
-  box-sizing: border-box;
-  width: min(560px, calc(100% - 24px));
+.settings-modal.media-sync-dialog,
+.settings-modal.media-folder-picker {
+  width: min(620px, calc(100% - 24px));
   max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: clamp(16px, 4vw, 26px);
   overflow: auto;
+  background: var(--bg-card);
+  border-color: var(--border);
+  color-scheme: dark;
 }
 
-.media-sync-dialog::backdrop {
+.media-sync-dialog::backdrop,
+.media-folder-picker::backdrop {
   background: rgba(5, 6, 9, 0.78);
 }
 
-.media-sync-dialog h2 {
-  margin-inline-end: 36px;
+.settings-modal.media-sync-dialog h2,
+.settings-modal.media-folder-picker h2 {
+  margin: 0 0 18px;
+  padding: 0;
+  font-size: 24px;
+  font-weight: 600;
+}
+
+.settings-modal.media-sync-dialog h2 {
+  padding-inline-end: 48px;
+}
+
+.media-sync-dialog .movie-modal-close {
+  width: 44px;
+  height: 44px;
+}
+
+.media-sync-dialog :focus-visible,
+.media-folder-picker :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.media-sync-dialog .configurator-actions,
+.media-folder-picker .configurator-actions {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.media-sync-dialog .configurator-actions button,
+.media-folder-picker .configurator-actions button {
+  width: auto;
+}
+
+.media-sync-dialog .configurator-primary,
+.media-folder-picker .configurator-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.media-sync-dialog .configurator-primary:disabled,
+.media-folder-picker .configurator-primary:disabled {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.media-sync-settings,
+.media-sync-section {
+  display: grid;
+  gap: 12px;
+}
+
+.media-sync-section {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-main);
+}
+
+.media-sync-section h3,
+.media-sync-section p,
+.media-sync-dialog .media-sync-message {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.media-sync-section h3 {
+  font-size: 17px;
+}
+
+.media-sync-note {
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.media-root-row,
+.media-exclusions-list li {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+
+.media-root-row .media-sync-note + p {
+  margin-top: 4px;
+}
+
+.media-sync-inline-actions,
+.media-sync-section-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.media-sync-section-heading {
+  justify-content: space-between;
+}
+
+.media-sync-section button {
+  min-width: 44px;
+  min-height: 44px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.media-sync-settings .media-sync-section button {
+  padding: 6px 10px;
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 14px;
+}
+
+.media-sync-section button:hover:enabled {
+  border-color: var(--accent);
+}
+
+.media-sync-section button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.media-exclusions-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.media-exclusions-list li {
+  grid-template-columns: 20px minmax(0, 1fr) 44px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.media-sync-settings .media-exclusions-list button {
+  font-size: 20px;
+}
+
+.media-sync-footer {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.media-sync-dialog .media-sync-footer .configurator-actions,
+.media-sync-progress .configurator-actions {
+  margin-top: 0;
+}
+
+.media-sync-dialog .media-sync-message,
+.media-folder-picker .media-sync-message {
+  padding: 10px 12px;
+  border-inline-start: 2px solid var(--accent);
+  border-radius: 4px;
+  background: var(--bg-main);
+  color: var(--text-primary);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.media-sync-dialog > .media-sync-message {
+  margin-top: 12px;
+}
+
+.media-sync-dialog .media-sync-message:empty {
+  padding: 0;
+  border: 0;
+}
+
+.media-sync-footer .media-sync-message:not(:empty) {
+  margin-bottom: 10px;
+}
+
+.media-sync-progress progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.media-folder-address {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.media-folder-address p {
+  margin: 0;
+  padding: 6px 8px 6px 0;
+  overflow-wrap: anywhere;
+}
+
+.media-folder-address button,
+.media-folder-row {
+  min-height: 44px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.media-folder-address button {
+  min-width: 44px;
+  border-inline-end: 1px solid var(--border);
+}
+
+.media-folder-picker button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.media-folder-list {
+  min-height: 4rem;
+  max-height: 46dvh;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-main);
+}
+
+.media-folder-list p {
+  margin: 0;
+  padding: 8px;
+}
+
+.media-folder-row {
+  display: grid;
+  width: 100%;
+  grid-template-columns: 20px minmax(0, 1fr) 16px;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 4px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.media-folder-row:hover:enabled,
+.media-folder-row:focus-visible {
+  background: var(--bg-hover);
+}
+
+.media-folder-row:focus-visible,
+.media-folder-address button:focus-visible {
+  outline-offset: -2px;
+}
+
+.media-folder-arrow {
+  color: var(--text-secondary);
+  font-size: 20px;
+}
+
+.media-drive-icon {
+  height: 10px;
+  border: 2px solid var(--text-secondary);
+  border-radius: 3px;
+}
+
+.media-folder-icon {
+  position: relative;
+  height: 12px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.media-folder-icon::before {
+  position: absolute;
+  top: -3px;
+  left: 0;
+  width: 9px;
+  height: 4px;
+  border-radius: 2px 2px 0 0;
+  background: inherit;
+  content: '';
 }
 
 .media-summary-grid {
@@ -68,9 +351,17 @@
   display: block;
 }
 
-.media-sync-dialog > .configurator-primary,
-.media-sync-dialog > .configurator-secondary {
-  min-height: 44px;
+@media (max-width: 480px) {
+  .media-sync-dialog .configurator-actions,
+  .media-folder-picker .configurator-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .media-sync-dialog .configurator-primary,
+  .media-folder-picker .configurator-primary {
+    grid-row: auto;
+  }
 }
 
 @media (max-width: 360px) {

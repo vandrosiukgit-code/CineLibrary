@@ -1,4 +1,5 @@
 import type { FilmographyWork } from './personApi'
+import type { AvailabilityStatus } from './movieCatalog'
 
 const API_URL = '/api/agents/movie-recommender'
 
@@ -84,6 +85,7 @@ export interface TemporaryRecommendation {
   issues: string[]
   scoreExplanation?: string | null
   canRequestDownload?: boolean
+  availability?: AvailabilityStatus | null
   mediaType?: 'movie' | 'tv'
   work?: FilmographyWork | null
   breakdown?: {

@@ -13,6 +13,8 @@ from pydantic import (
 )
 
 
+IMDB_ID_PATTERN = r"^tt\d{7,10}$"
+
 CreditType = Literal["actor", "director", "producer", "writer", "composer"]
 IdentificationStatus = Literal["identified", "ambiguous", "not_found"]
 LibrarianStatus = Literal[
@@ -77,6 +79,10 @@ class LocalizedName(StrictModel):
     display_name: str = Field(alias="displayName", min_length=1)
 
 
+class MovieGenreDraft(LocalizedName):
+    tmdb_id: int | None = Field(default=None, alias="tmdbId", gt=0)
+
+
 class CertificationDraft(StrictModel):
     country: str = Field(min_length=2, max_length=2)
     rating: str = Field(min_length=1, max_length=20)
@@ -100,12 +106,12 @@ class MovieCardDraft(StrictModel):
     original_title: str = Field(alias="originalTitle", min_length=1)
     release_year: int = Field(alias="releaseYear", ge=1888, le=2200)
     tmdb_id: int = Field(alias="tmdbId", gt=0)
-    imdb_id: str | None = Field(alias="imdbId", pattern=r"^tt\d{7,10}$")
+    imdb_id: str | None = Field(alias="imdbId", pattern=IMDB_ID_PATTERN)
     runtime_minutes: int | None = Field(alias="runtimeMinutes", gt=0)
     countries: list[str]
     original_language: str | None = Field(alias="originalLanguage")
     certification: CertificationDraft | None
-    genres: list[LocalizedName]
+    genres: list[MovieGenreDraft]
     overview: str | None
     credits: list[MovieCreditDraft]
     production_companies: list[str] = Field(alias="productionCompanies")

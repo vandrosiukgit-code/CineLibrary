@@ -43,7 +43,7 @@ def test_partial_updates_preserve_existing_credentials(client, monkeypatch):
 
 
 @pytest.mark.parametrize(("key", "module", "path", "result"), [
-    ("replicate", "replicate_gemini", "/v1/account", {"username": "test"}),
+    ("replicate", "replicate", "/v1/account", {"username": "test"}),
     ("tmdb", "tmdb", "/3/authentication", {"success": True}),
 ])
 def test_checks_only_read_auth_endpoint(client, monkeypatch, key, module, path, result):

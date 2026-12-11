@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app.schemas.movie_research import MovieCardDraft
-from app.schemas.movies import MovieRead
+from app.schemas.movies import AvailabilityStatus, MovieRead
 from app.schemas.people import FilmographyMediaType, FilmographyWorkRead
 
 
@@ -155,6 +155,7 @@ class TemporaryRecommendation(StrictModel):
     score_explanation: str | None = Field(default=None, alias="scoreExplanation")
     breakdown: RecommendationBreakdown | None = None
     can_request_download: bool = Field(default=True, alias="canRequestDownload")
+    availability: AvailabilityStatus | None = None
     media_type: FilmographyMediaType = Field(default="movie", alias="mediaType")
     work: FilmographyWorkRead | None = None
 

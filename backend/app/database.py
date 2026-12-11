@@ -44,13 +44,13 @@ class MovieDatabase:
                 version = int(migration_path.name.split("_", 1)[0])
                 if self._migration_applied(connection, version):
                     continue
+                if upgrading and version in (16, 19):
+                    with NamedTemporaryFile(dir=self.path.parent, prefix=f"{self.path.name}.pre-{version:03d}-",
+                                            suffix=".bak", delete=False) as backup:
+                        backup_path = backup.name
+                    with closing(sqlite3.connect(backup_path)) as destination:
+                        connection.backup(destination)
                 if version == 16:
-                    if upgrading:
-                        with NamedTemporaryFile(dir=self.path.parent, prefix=self.path.name + ".pre-016-",
-                                                suffix=".bak", delete=False) as backup:
-                            backup_path = backup.name
-                        with closing(sqlite3.connect(backup_path)) as destination:
-                            connection.backup(destination)
                     connection.create_function("SCANNED_CL", 2, lambda path, kind:
                                                copy_cl_id(PureWindowsPath(path).name, kind) if path else None)
                 connection.executescript(migration_path.read_text(encoding="utf-8"))

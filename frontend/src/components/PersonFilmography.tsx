@@ -1,13 +1,13 @@
 import { useMemo, useState } from 'react'
+import {
+  collectGenreOptions, compareCatalogNames, compareNullableNumbers,
+  matchesCategory, matchesFilterSearch, matchesGenres, normalizeFilterSearch,
+} from '../data/catalogFilters'
+import type { GenreIdentity } from '../data/movieCatalog'
 import type { PersonFilmographyItem } from '../data/personApi'
-import { CatalogIcon, CatalogMenu } from './CatalogControls'
+import { CatalogCategoryMenu, CatalogGenresMenu, CatalogIcon, CatalogMenu } from './CatalogControls'
 
 const batchSize = 20
-const collator = new Intl.Collator('ru', { sensitivity: 'base', numeric: true })
-const categories = [
-  ['', 'Все категории'], ['movie', 'Художественные фильмы'],
-  ['tv', 'Сериалы'], ['doc', 'Документальное кино'],
-]
 const libraryOptions = [['', 'Все произведения'], ['in', 'В моей библиотеке'], ['out', 'Вне библиотеки']]
 const sortOptions = [
   ['rating-desc', 'TMDB по убыванию'], ['rating-asc', 'TMDB по возрастанию'],
@@ -23,6 +23,7 @@ const roleNames: Record<string, string> = {
 type Entry = {
   key: string
   work: PersonFilmographyItem
+  genreDetails: GenreIdentity[]
   roles: Set<string>
   credits: Set<string>
 }
@@ -32,7 +33,10 @@ function collectEntries(items: PersonFilmographyItem[]) {
     const key = `${work.mediaType}:${work.tmdbMovieId}`
     let entry = entries.get(key)
     if (!entry) {
-      entry = { key, work, roles: new Set(), credits: new Set() }
+      entry = {
+        key, work, genreDetails: work.genreDetails?.length ? work.genreDetails : work.genres.map(name => ({ name })),
+        roles: new Set(), credits: new Set(),
+      }
       entries.set(key, entry)
     }
     const role = work.creditKind === 'cast'
@@ -43,12 +47,6 @@ function collectEntries(items: PersonFilmographyItem[]) {
     if (credit) entry.credits.add(credit)
   }
   return Array.from(entries.values())
-}
-
-function compareNullable(a: number | null, b: number | null, direction: number) {
-  if (a === null) return b === null ? 0 : 1
-  if (b === null) return -1
-  return (a - b) * direction
 }
 
 export function PersonFilmography({ items, onEnterRow, onLeaveRow, onOpenRow, onOpenPreview, previewKey }: {
@@ -62,25 +60,30 @@ export function PersonFilmography({ items, onEnterRow, onLeaveRow, onOpenRow, on
   const [filters, setFilters] = useState(initialFilters)
   const [visibleCount, setVisibleCount] = useState(batchSize)
   const entries = useMemo(() => collectEntries(items), [items])
-  const genres = Array.from(new Set(entries.flatMap(({ work }) => work.genres))).sort(collator.compare)
-  const roles = Array.from(new Set(entries.flatMap((entry) => [...entry.roles]))).sort(collator.compare)
-  const search = filters.search.toLocaleLowerCase('ru').trim()
-  const results = entries.filter(({ work, roles }) => {
-    if (search && ![work.title, work.originalTitle].some(title => title.toLocaleLowerCase('ru').includes(search))) return false
-    if (filters.category === 'doc' && !work.documentary) return false
-    if (filters.category === 'movie' && (work.mediaType !== 'movie' || work.documentary)) return false
-    if (filters.category === 'tv' && work.mediaType !== 'tv') return false
-    if (filters.role && !roles.has(filters.role)) return false
-    if (filters.library && work.inLibrary !== (filters.library === 'in')) return false
-    if (!filters.genres.length) return true
-    const hasGenre = (genre: string) => work.genres.includes(genre)
-    return filters.allGenres ? filters.genres.every(hasGenre) : filters.genres.some(hasGenre)
+  const genres = useMemo(() => collectGenreOptions(entries.flatMap(entry => entry.genreDetails)), [entries])
+  const [appliedGenres, setAppliedGenres] = useState(genres)
+  if (appliedGenres !== genres) {
+    setAppliedGenres(genres)
+    const selection = genres.reconcileSelection(filters.genres)
+    if (selection !== filters.genres) {
+      setFilters({ ...filters, genres: selection })
+      setVisibleCount(batchSize)
+    }
+  }
+  const roles = Array.from(new Set(entries.flatMap((entry) => [...entry.roles]))).sort(compareCatalogNames)
+  const search = normalizeFilterSearch(filters.search)
+  const results = entries.filter(({ work, roles, genreDetails }) => {
+    return matchesFilterSearch(search, [work.title, work.originalTitle])
+      && matchesCategory(filters.category, work.mediaType, work.documentary)
+      && (!filters.role || roles.has(filters.role))
+      && (!filters.library || work.inLibrary === (filters.library === 'in'))
+      && matchesGenres(genreDetails, filters, genres.keyFor)
   }).sort((a, b) => {
     let value = 0
     const direction = filters.sort.endsWith('asc') ? 1 : -1
-    if (filters.sort.startsWith('rating')) value = compareNullable(a.work.voteAverage, b.work.voteAverage, direction)
-    if (filters.sort.startsWith('year')) value = compareNullable(a.work.releaseYear, b.work.releaseYear, direction)
-    return value || collator.compare(a.work.title, b.work.title) || collator.compare(a.key, b.key)
+    if (filters.sort.startsWith('rating')) value = compareNullableNumbers(a.work.voteAverage, b.work.voteAverage, direction)
+    if (filters.sort.startsWith('year')) value = compareNullableNumbers(a.work.releaseYear, b.work.releaseYear, direction)
+    return value || compareCatalogNames(a.work.title, b.work.title) || compareCatalogNames(a.key, b.key)
   })
   const shown = Math.min(visibleCount, results.length)
   const hasFilters = filters.search || filters.category || filters.genres.length ||
@@ -91,7 +94,7 @@ export function PersonFilmography({ items, onEnterRow, onLeaveRow, onOpenRow, on
     setVisibleCount(batchSize)
   }
 
-  function menu(key: 'category' | 'role' | 'library' | 'sort', label: string, options: string[][]) {
+  function menu(key: 'role' | 'library' | 'sort', label: string, options: string[][]) {
     const selected = filters[key]
     return <CatalogMenu label={label} value={selected ? options.find(([id]) => id === selected)?.[1] : undefined}
       active={selected !== initialFilters[key]}>{close => options.map(([id, name]) => (
@@ -112,18 +115,10 @@ export function PersonFilmography({ items, onEnterRow, onLeaveRow, onOpenRow, on
           <span role="status">Найдено {results.length} из {entries.length}</span>
         </div>
         <div className="filmography-filters">
-          {menu('category', 'Категория', categories)}
-          {genres.length > 0 && (
-            <CatalogMenu label="Жанры" active={filters.genres.length > 0 || filters.allGenres}
-              value={filters.genres.length ? `Жанры (${filters.genres.length})` : undefined}
-              description={filters.genres.join(', ') || undefined}>{() => <>
-                <label><input type="checkbox" checked={filters.allGenres}
-                  onChange={event => change({ allGenres: event.target.checked })} />Все выбранные (И)</label>
-                {genres.map(genre => <label key={genre}><input type="checkbox" checked={filters.genres.includes(genre)}
-                  onChange={event => change({ genres: event.target.checked
-                    ? [...filters.genres, genre]
-                    : filters.genres.filter(item => item !== genre) })} />{genre}</label>)}
-              </>}</CatalogMenu>
+          <CatalogCategoryMenu category={filters.category} change={category => change({ category })} />
+          {genres.options.length > 0 && (
+            <CatalogGenresMenu genres={genres.options}
+              value={{ genres: filters.genres, allGenres: filters.allGenres }} change={change} />
           )}
           {menu('role', 'Участие', [['', 'Все функции'], ...roles.map(role => [role, role])])}
           {menu('library', 'В библиотеке', libraryOptions)}
