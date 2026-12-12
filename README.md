@@ -58,6 +58,38 @@ http://127.0.0.1:8000
 API documentation:
 http://127.0.0.1:8000/docs
 
+## Восстановление локальных баз после клонирования
+
+SQLite-базы не входят в Git. `data/movies.db` создаётся при первом запуске backend; личный каталог, оценки и настройки не скачиваются из интернета. Для TMDB и Replicate настройте собственные учётные данные (см. ниже).
+
+### Movie DNA: MovieLens 25M Tag Genome
+
+Подтверждённый источник — GroupLens, версия MovieLens 25M (2019):
+
+- [Страница датасета](https://grouplens.org/datasets/movielens/25m/)
+- [Архив ml-25m.zip](https://files.grouplens.org/datasets/movielens/ml-25m.zip) (около 250 MB)
+- [Контрольная сумма MD5](https://files.grouplens.org/datasets/movielens/ml-25m.zip.md5)
+- [Условия использования и описание формата](https://files.grouplens.org/datasets/movielens/ml-25m-README.html)
+
+Перед скачиванием ознакомьтесь с условиями GroupLens: исследовательское использование допускается на указанных условиях, перераспределение требует отдельного разрешения, а коммерческое или приносящее доход использование — предварительного согласования. Не добавляйте скачанные данные в Git.
+
+**Важно:** в проверенной версии ветки master импортёр MovieLens ещё отсутствует. Ниже — инструкция для версии с Movie DNA (реализация обнаружена в [резервной ветке](https://github.com/vandrosiukgit-code/CineLibrary/tree/backup/local-2026-11-20/backend/app/repositories)). Не переключайте существующую рабочую копию на резервную ветку только ради данных.
+
+1. Скачайте архив и контрольную сумму. В PowerShell сравните результат `Get-FileHash .\ml-25m.zip -Algorithm MD5` с опубликованным MD5.
+2. Извлеките в папку `tag_genom/` в корне проекта три CSV из одного архива: `links.csv`, `genome-tags.csv`, `genome-scores.csv`. Не смешивайте версии. Для архива, извлечённых файлов и индекса потребуется дополнительное свободное место.
+3. Если в вашей версии присутствует `backend/app/repositories/movielens.py`, из корня проекта с установленными зависимостями выполните:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+cd backend
+python -m app.repositories.movielens import --dataset-version movielens-25m
+python -m app.repositories.movielens lookup 862 --summary
+```
+
+Импортёр создаёт `data/movielens.db`; проверка TMDB ID 862 должна вернуть статус `found`, источник `original` и ненулевое количество тегов. Это инструкция по проверенному коду импортёра резервной ветки, а не результат фактически выполненного импорта в чистом клоне master.
+
+**Другие источники:** точные идентификаторы подключённых наборов Hugging Face в проверенной версии репозитория пока не установлены. Не подменяйте их случайными аналогами. Полный аудит актуальной локальной версии, manifest всех источников и единый установщик описаны в [задании по воспроизводимой установке](to_do_folder/12.12.2026/CineLibrary_Reproducible_External_Datasets_Setup_TZ.md). До его выполнения полнота перечня и автоматическое развёртывание всех внешних баз не подтверждены.
+
 ## Movie Database
 
 The backend creates an empty `data\movies.db` automatically on first startup.
