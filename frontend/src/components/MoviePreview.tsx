@@ -3,12 +3,14 @@ import { createPortal } from 'react-dom'
 import type { DownloadReviewDecision, DownloadReviewItem } from '../data/movieApi'
 import type { FilmographyWork } from '../data/personApi'
 import { DownloadReviewActions, type DownloadFeedback } from './DownloadReviewActions'
+import { PosterButton, type ImagePreview } from './Poster'
 
 interface MoviePreviewProps {
   movie: FilmographyWork
   anchor: HTMLElement
   manual: boolean
   documentary?: boolean
+  posterPreviewOpen: boolean
   requestDownload: 'enabled' | 'disabled' | 'hidden'
   downloadPending: boolean
   downloadRequested: boolean
@@ -17,13 +19,15 @@ interface MoviePreviewProps {
     onClose: (restoreFocus: boolean) => void
     onPointerEnter: () => void
     onPointerLeave: () => void
+    onEnlargePoster: (image: ImagePreview) => void
     onRequestDownload: (tmdbId: number) => void
     onDownloadReview: (attempt: DownloadReviewItem, decision: DownloadReviewDecision) => void
   }
 }
 
 export function MoviePreview({
-  movie, anchor, manual, documentary, requestDownload, downloadPending, downloadRequested, downloadResult, actions,
+  movie, anchor, manual, documentary, posterPreviewOpen, requestDownload, downloadPending, downloadRequested,
+  downloadResult, actions,
 }: MoviePreviewProps) {
   const titleId = useId()
   const panel = useRef<HTMLElement>(null)
@@ -89,12 +93,13 @@ export function MoviePreview({
   useEffect(() => {
     const outside = (event: PointerEvent) => {
       const target = event.target
+      if (target instanceof Element && target.closest('.image-lightbox')) return
       if (target instanceof Node && !panel.current?.contains(target) && !anchor.contains(target)) {
         onClose(false)
       }
     }
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
+      if (event.key !== 'Escape' || posterPreviewOpen) return
       event.preventDefault()
       event.stopPropagation()
       onClose(manual)
@@ -105,7 +110,7 @@ export function MoviePreview({
       window.removeEventListener('pointerdown', outside)
       window.removeEventListener('keydown', escape, true)
     }
-  }, [anchor, manual, onClose])
+  }, [anchor, manual, onClose, posterPreviewOpen])
 
   const category = documentary ? 'Документальное кино' : movie.mediaType === 'tv' ? 'Сериал' : 'Фильм'
   const metadata = [movie.releaseYear, category, ...movie.genres].filter(Boolean).join(' · ')
@@ -119,7 +124,8 @@ export function MoviePreview({
           aria-label="Закрыть предпросмотр" onClick={() => onClose(manual)}>×</button>
       </header>
       <div className="movie-preview-body" tabIndex={0} aria-label="Сведения о произведении">
-        {movie.posterUrl ? <img className="movie-preview-poster" src={movie.posterUrl} alt="" /> : (
+        {movie.posterUrl ? <PosterButton src={movie.posterUrl} title={movie.title} context="preview"
+          imageClassName="movie-preview-poster" onEnlarge={actions.onEnlargePoster} /> : (
           <span className="movie-preview-poster movie-preview-poster-fallback">Нет постера</span>
         )}
         <div className="movie-preview-content">

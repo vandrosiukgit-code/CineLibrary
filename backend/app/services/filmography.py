@@ -133,7 +133,7 @@ class FilmographyService:
             result = fetch()
             payload = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
             with self._lock:
-                if len(payload) <= self.max_bytes and self.max_entries > 0:
+                if self._pending.get(key) is pending and len(payload) <= self.max_bytes and self.max_entries > 0:
                     while self._entries and (
                         len(self._entries) >= self.max_entries
                         or self._size + len(payload) > self.max_bytes
@@ -149,7 +149,61 @@ class FilmographyService:
             raise
         finally:
             with self._lock:
-                del self._pending[key]
+                if self._pending.get(key) is pending:
+                    del self._pending[key]
+
+    def save_refreshed_person(self, person: dict[str, Any], bundle: dict[str, Any]) -> bool:
+        if not isinstance(bundle, dict) or type(bundle.get("id")) is not int or bundle["id"] != person["tmdb_id"]:
+            return False
+        name = bundle.get("name")
+        aliases = bundle.get("also_known_as")
+        if not isinstance(name, str) or not name.strip() or (
+            aliases is not None and (not isinstance(aliases, list) or any(not isinstance(alias, str) for alias in aliases))
+        ):
+            return False
+        raw_credits = bundle.get("movie_credits")
+        if not isinstance(raw_credits, dict):
+            return False
+        credits = []
+        for kind in ("cast", "crew"):
+            items = raw_credits.get(kind)
+            if not isinstance(items, list):
+                return False
+            for item in items:
+                if not isinstance(item, dict):
+                    return False
+                text_fields = (
+                    "title", "original_title", "release_date", "poster_path", "credit_id", "character", "department", "job",
+                )
+                if any(item.get(field) is not None and not isinstance(item[field], str) for field in text_fields):
+                    return False
+                poster = item.get("poster_path")
+                rating = item.get("vote_average")
+                if (poster and not poster.startswith("/")) or (
+                    rating is not None and (type(rating) not in (int, float) or not 0 <= rating <= 10)
+                ):
+                    return False
+                work = self.project_work({**item, "genres": []}, "movie")
+                if work is None:
+                    return False
+                credits.append({
+                    **work, "credit_kind": kind, "known_title": item.get("title") or None,
+                    "known_original_title": item.get("original_title") or None,
+                    "tmdb_credit_id": item.get("credit_id"),
+                    **{field: item.get(field) or None for field in ("character", "department", "job")},
+                })
+        try:
+            if not self.repository.save_refreshed_person(person, bundle, credits):
+                return False
+        except (AttributeError, TypeError, ValueError):
+            return False
+        key = ("person", person["tmdb_id"])
+        with self._lock:
+            entry = self._entries.pop(key, None)
+            if entry is not None:
+                self._size -= len(entry[1])
+            self._pending.pop(key, None)
+        return True
 
     def _fetch_credits(self, tmdb_id: int) -> list[dict[str, Any]]:
         tmdb = TMDBClient.from_environment()

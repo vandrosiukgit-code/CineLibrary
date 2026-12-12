@@ -1,6 +1,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
+import { EnlargedPoster, PosterButton, type ImagePreview } from './components/Poster'
 import { generateUUID } from './utils/generateUUID'
 import {
   CatalogControls, CatalogIcon, CatalogMenu,
@@ -38,6 +39,7 @@ import type {
 import {
   loadFilmographyWork,
   loadPerson,
+  resolveMoviePerson,
   type PersonFilmographyItem,
   type PersonRecord,
 } from './data/personApi'
@@ -216,17 +218,19 @@ function App() {
   const [catalogRevision, setCatalogRevision] = useState(0)
   const [loadedCatalogRevision, setLoadedCatalogRevision] = useState<number | null>(null)
   const [mediaCatalog, setMediaCatalog] = useState<{
-    status: MediaSyncStatus
+    status: MediaSyncStatus | 'all'
     revision: number
     movies: MovieView[] | null
   } | null>(null)
   const [changingWatchId, setChangingWatchId] = useState<number | null>(null)
   const [watchNotice, setWatchNotice] = useState<MovieView | null>(null)
   const [search, setSearch] = useState('')
-  const [filters, setFilters] = useState(() => ({ ...initialFilters, availability: 'available' }))
+  const [searchFields, setSearchFields] = useState({ title: true, people: false })
+  const [filters, setFilters] = useState(initialFilters)
   const [sort, setSort] = useState<CatalogSort>(savedSort)
-  const mediaStatus = filters.availability === 'available' || filters.availability === 'downloading'
-    ? filters.availability : null
+  const { availability } = filters
+  const mediaStatus = availability === 'available' || availability === 'downloading'
+    ? availability : availability === '' ? 'all' : null
   const currentMedia = mediaCatalog?.status === mediaStatus && mediaCatalog.revision === catalogRevision
     ? mediaCatalog : null
   const catalogMovies = mediaStatus ? currentMedia?.movies ?? EMPTY_CATALOG : knownMovies
@@ -239,12 +243,14 @@ function App() {
     if (genres !== filters.genres) setFilters({ ...filters, genres })
   }
   const movies = useMemo(() => catalogMovies
-    .filter(movie => matchesCatalog(movie, filters, search, knownGenres.keyFor))
-    .sort((a, b) => compareMovies(a, b, sort)), [catalogMovies, filters, search, sort, knownGenres])
+    .filter(movie => matchesCatalog(movie, filters, search, knownGenres.keyFor, searchFields))
+    .sort((a, b) => compareMovies(a, b, sort)), [catalogMovies, filters, search, searchFields, sort, knownGenres])
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState('')
   const catalogLoading = mediaStatus ? currentMedia === null : isLoading
-  const catalogError = currentMedia?.movies === null ? 'Не удалось загрузить медиатеку.' : error
+  const catalogError = mediaStatus
+    ? currentMedia?.movies === null ? 'Не удалось загрузить медиатеку.' : ''
+    : error
   const [selectedMovie, setSelectedMovie] = useState<MovieView | null>(null)
   const [selectedPerson, setSelectedPerson] = useState<MovieCredit | null>(null)
   const [personDetails, setPersonDetails] = useState<PersonRecord | null>(null)
@@ -274,10 +280,44 @@ function App() {
   const requestInFlight = useRef(false)
   const [downloadResults, setDownloadResults] = useState<Partial<Record<number, DownloadFeedback>>>({})
   const [activeDownloadIds, setActiveDownloadIds] = useState<ReadonlySet<number>>(() => new Set())
-  const [enlargedImage, setEnlargedImage] = useState<{
-    src: string
-    alt: string
-  } | null>(null)
+  const [enlargedImage, setEnlargedImage] = useState<ImagePreview | null>(null)
+  const hoverPosterRef = useRef<HTMLDivElement>(null)
+  const closeEnlargedImage = useCallback(() => {
+    setEnlargedImage(null)
+    if (enlargedImage?.mode === 'modal') enlargedImage.opener?.focus({ preventScroll: true })
+  }, [enlargedImage])
+
+  useLayoutEffect(() => {
+    const layer = hoverPosterRef.current
+    const opener = enlargedImage?.opener
+    if (!layer || !opener || enlargedImage.mode !== 'hover') return
+
+    const anchor = opener.getBoundingClientRect()
+    layer.style.setProperty('--poster-anchor-x', `${anchor.left + anchor.width / 2}px`)
+    layer.style.setProperty('--poster-anchor-y', `${anchor.top + anchor.height / 2}px`)
+    const trackPointer = (event: PointerEvent) => {
+      const inside = (rect: DOMRect) => event.clientX >= rect.left && event.clientX <= rect.right
+        && event.clientY >= rect.top && event.clientY <= rect.bottom
+      if (!opener.isConnected || (!inside(layer.getBoundingClientRect()) && !inside(opener.getBoundingClientRect()))) {
+        closeEnlargedImage()
+      }
+    }
+    const leaveViewport = (event: PointerEvent) => {
+      if (event.relatedTarget === null) closeEnlargedImage()
+    }
+    window.addEventListener('pointermove', trackPointer)
+    window.addEventListener('pointerout', leaveViewport)
+    window.addEventListener('scroll', closeEnlargedImage, true)
+    window.addEventListener('resize', closeEnlargedImage)
+    window.addEventListener('blur', closeEnlargedImage)
+    return () => {
+      window.removeEventListener('pointermove', trackPointer)
+      window.removeEventListener('pointerout', leaveViewport)
+      window.removeEventListener('scroll', closeEnlargedImage, true)
+      window.removeEventListener('resize', closeEnlargedImage)
+      window.removeEventListener('blur', closeEnlargedImage)
+    }
+  }, [enlargedImage, closeEnlargedImage])
   const [isRecommendationOpen, setIsRecommendationOpen] = useState(false)
   const [isLibraryImportOpen, setIsLibraryImportOpen] = useState(false)
   const [libraryImportText, setLibraryImportText] = useState('')
@@ -364,12 +404,8 @@ function App() {
     setBiographyExpanded(false)
     closeFilmographyPreview(false)
     setPersonDetails(null)
-    setIsPersonLoading(person.personId !== null)
-    setPersonError(
-      person.personId === null
-        ? 'Карточка пока не связана с базой людей.'
-        : '',
-    )
+    setIsPersonLoading(true)
+    setPersonError('')
     setSelectedPerson(person)
   }
 
@@ -402,6 +438,11 @@ function App() {
     previewOpenerRef.current = null
   }, [clearPreviewTimer])
 
+  const openPoster = (image: ImagePreview) => {
+    clearPreviewTimer()
+    setEnlargedImage(current => current && image.mode === 'hover' ? current : image)
+  }
+
   useEffect(() => clearPreviewTimer, [clearPreviewTimer])
 
   const hoverFilmographyItem = (anchor: HTMLElement, work: PersonFilmographyItem) => {
@@ -414,7 +455,7 @@ function App() {
   }
 
   const scheduleFilmographyPreviewClose = () => {
-    if (filmographyPreview?.manual) return
+    if (filmographyPreview?.manual || enlargedImage?.mode === 'modal') return
     clearPreviewTimer()
     previewTimerRef.current = window.setTimeout(() => closeFilmographyPreview(false), 250)
   }
@@ -569,7 +610,11 @@ function App() {
     const save = (movies: MovieView[] | null) => {
       if (!controller.signal.aborted) setMediaCatalog({ status: mediaStatus, revision: catalogRevision, movies })
     }
-    loadMovies('', 'all', { genre: '', sort: 'title_asc', availability: mediaStatus, personalLibrary: false }, controller.signal)
+    loadMovies('', 'all', {
+      genre: '', sort: 'title_asc', personalLibrary: false,
+      availability: mediaStatus === 'all' ? undefined : mediaStatus,
+      includeMedia: mediaStatus === 'all',
+    }, controller.signal)
       .then(save)
       .catch(() => save(null))
     return () => controller.abort()
@@ -721,34 +766,42 @@ function App() {
 
   useEffect(() => {
     if (!selectedPerson) return
-    if (selectedPerson.personId === null) return
-
     const controller = new AbortController()
-    loadPerson(selectedPerson.personId, controller.signal)
+    const loadSelectedPerson = async () => {
+      let personId = selectedPerson.personId
+      if (personId === null) {
+        if (selectedMovieId === undefined) throw new Error('Участник не найден в карточке фильма.')
+        personId = await resolveMoviePerson(selectedMovieId, selectedPerson.id, controller.signal)
+      }
+      return loadPerson(personId, controller.signal)
+    }
+    loadSelectedPerson()
       .then((person) => {
         if (controller.signal.aborted) return
         setPersonDetails((current) => person.filmographyUnavailable && current?.id === person.id
           && !current.filmographyUnavailable ? current : person)
         setPersonError(person.filmographyUnavailable ? 'Не удалось обновить фильмографию.' : '')
       })
-      .catch(() => {
-        if (!controller.signal.aborted) setPersonError('Не удалось загрузить карточку человека.')
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          setPersonError(error instanceof Error ? error.message : 'Не удалось загрузить карточку человека.')
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setIsPersonLoading(false)
       })
 
     return () => controller.abort()
-  }, [selectedPerson, personLoadAttempt, catalogRevision])
+  }, [selectedPerson, selectedMovieId, personLoadAttempt, catalogRevision])
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (isMenuOpen) {
+        if (enlargedImage) {
+          closeEnlargedImage()
+        } else if (isMenuOpen) {
           setIsMenuOpen(false)
           menuToggle.current?.focus()
-        } else if (enlargedImage) {
-          setEnlargedImage(null)
         } else if (filmographyDetailOpen) {
           setFilmographyDetail(null)
         } else if (selectedPerson) {
@@ -778,6 +831,7 @@ function App() {
     selectedPerson,
     isMovieEditing,
     enlargedImage,
+    closeEnlargedImage,
     filmographyDetailOpen,
     isRecommendationOpen,
     closeRecommendation,
@@ -1139,18 +1193,11 @@ function App() {
 
         <section className="content-section">
           <div className="section-heading">
-            <div>
-              <h2 ref={libraryHeading} tabIndex={-1}>{mediaStatus ? availabilityLabels[mediaStatus] : 'Моя библиотека'}</h2>
-
-              {!catalogLoading && <p aria-live="polite">Найдено: {movies.length} из {catalogMovies.length}</p>}
-            </div>
-            <button type="button" className="catalog-trigger"
-              onClick={() => showMediaStatus(mediaStatus ? '' : 'available')}>
-              {mediaStatus ? 'Моя библиотека' : 'На диске'}
-            </button>
+            <h2 ref={libraryHeading} tabIndex={-1}>Моя библиотека</h2>
+            {!catalogLoading && <p aria-live="polite">Найдено: {movies.length} из {catalogMovies.length}</p>}
           </div>
           <CatalogControls key={mediaStatus} f={filters} change={(next) => { setWatchNotice(null); setFilters(next) }}
-            genres={knownGenres.options} search={search}
+            genres={knownGenres.options} search={search} searchFields={searchFields} setSearchFields={setSearchFields}
             setSearch={(next) => { setWatchNotice(null); setSearch(next) }} sort={sort} setSort={setSort} />
 
           <div className="catalog-watch-notice" role="status">
@@ -1176,25 +1223,22 @@ function App() {
                 className="movie-card"
                 key={movie.id}
               >
-                <button
-                  className="movie-poster-button"
-                  onClick={() => openMovie(movie)}
-                  aria-label={`Подробнее о фильме ${movie.title}`}
-                >
-                  <div
-                    className="movie-poster"
-                  >
-                    <img
-                      src={movie.poster ?? undefined}
-                      alt={movie.title}
-                    />
-
-                    {movie.tmdbRating !== null && <div className="movie-rating" aria-label={`Рейтинг TMDB ${movie.tmdbRating}`}>★ {movie.tmdbRating.toFixed(1)}</div>}
+                {movie.poster ? (
+                  <PosterButton src={movie.poster} title={movie.title} context="catalog"
+                    className="movie-poster movie-poster-button" onEnlarge={openPoster}>
+                    {movie.tmdbRating !== null && <span className="movie-rating" aria-hidden="true">★ {movie.tmdbRating.toFixed(1)}</span>}
+                  </PosterButton>
+                ) : (
+                  <div className="movie-poster">
+                    {movie.tmdbRating !== null && <span className="movie-rating" aria-label={`Рейтинг TMDB ${movie.tmdbRating}`}>★ {movie.tmdbRating.toFixed(1)}</span>}
                   </div>
-                </button>
+                )}
 
                 <div className="movie-info">
-                  <h3 title={movie.title}>{movie.title}</h3>
+                  <h3 title={movie.title}>
+                    <button type="button" className="movie-title-button" onClick={() => openMovie(movie)}
+                      aria-label={`Подробнее о фильме ${movie.title}`}>{movie.title}</button>
+                  </h3>
 
                   <p>
                     {movie.year} · {movie.genre}
@@ -1433,6 +1477,7 @@ function App() {
                 requestedCount={submittedRecommendation?.limit ?? recommendationCount}
                 knownMovies={knownMovies}
                 activeDownloadIds={activeDownloadIds}
+                onEnlargePoster={openPoster}
                 onDownloadsConfirmed={rememberActiveDownloads}
                 onBack={() => setRecommendationResult(null)}
               />
@@ -1654,7 +1699,7 @@ function App() {
           }}
           actions={{
             onClose: closeMovie,
-            onEnlargePoster: (src, alt) => setEnlargedImage({ src, alt }),
+            onEnlargePoster: openPoster,
             onOpenPerson: openPerson,
             onRequestDownload: submitDownloadRequest,
             onDownloadReview: submitDownloadReview,
@@ -1711,9 +1756,7 @@ function App() {
             {personError && !personDetails?.filmographyUnavailable && (
               <p className="person-modal-message person-modal-error">
                 {personError}
-                {selectedPerson.personId !== null && (
-                  <button type="button" className="catalog-reset" onClick={retryPerson}>Повторить</button>
-                )}
+                <button type="button" className="catalog-reset" onClick={retryPerson}>Повторить</button>
               </p>
             )}
 
@@ -1793,6 +1836,7 @@ function App() {
                       key={personDetails.id}
                       items={personDetails.filmography}
                       onEnterRow={hoverFilmographyItem}
+                      onEnlargePoster={openPoster}
                       onLeaveRow={scheduleFilmographyPreviewClose}
                       onOpenPreview={openFilmographyPreview}
                       previewKey={filmographyPreview ? `${previewMediaType}:${previewWorkId}` : undefined}
@@ -1815,7 +1859,7 @@ function App() {
           {...getFilmographyDownloadState(filmographyDetail.work)}
           actions={{
             onClose: () => setFilmographyDetail(null),
-            onEnlargePoster: (src, alt) => setEnlargedImage({ src, alt }),
+            onEnlargePoster: openPoster,
             onRequestDownload: submitDownloadRequest,
             onDownloadReview: submitDownloadReview,
           }}
@@ -1829,11 +1873,13 @@ function App() {
           anchor={filmographyPreview.anchor}
           manual={filmographyPreview.manual}
           documentary={filmographyPreview.documentary}
+          posterPreviewOpen={Boolean(enlargedImage?.mode)}
           {...getFilmographyDownloadState(filmographyPreview.work)}
           actions={{
             onClose: closeFilmographyPreview,
             onPointerEnter: clearPreviewTimer,
             onPointerLeave: scheduleFilmographyPreviewClose,
+            onEnlargePoster: openPoster,
             onRequestDownload: submitDownloadRequest,
             onDownloadReview: submitDownloadReview,
           }}
@@ -1843,27 +1889,36 @@ function App() {
       {connectionDialog === 'telegram' && <TelegramDialog onClose={closeConnectionDialog} />}
       {connectionDialog === 'api' && <ExternalAPIDialog onClose={closeConnectionDialog} />}
 
-      {enlargedImage && (
+      {enlargedImage?.mode === 'hover' && (
+        <div className="poster-hover-lightbox" ref={hoverPosterRef} aria-hidden="true">
+          <EnlargedPoster src={enlargedImage.src} alt="" />
+        </div>
+      )}
+      {enlargedImage && enlargedImage.mode !== 'hover' && (
         <div
           className="image-lightbox"
           role="dialog"
           aria-modal="true"
           aria-label={`Увеличенное изображение: ${enlargedImage.alt}`}
-          onClick={() => setEnlargedImage(null)}
+          onClick={closeEnlargedImage}
+          onKeyDown={event => {
+            if (enlargedImage.mode === 'modal' && event.key === 'Tab') event.preventDefault()
+          }}
         >
           <button
             type="button"
             className="image-lightbox-close"
-            onClick={() => setEnlargedImage(null)}
+            autoFocus={enlargedImage.mode === 'modal'}
+            onClick={closeEnlargedImage}
             aria-label="Закрыть увеличенное изображение"
           >
             ×
           </button>
-          <img
-            src={enlargedImage.src}
-            alt={enlargedImage.alt}
-            onClick={(event) => event.stopPropagation()}
-          />
+          {enlargedImage.mode === 'modal' ? (
+            <EnlargedPoster src={enlargedImage.src} alt={enlargedImage.alt} className="enlarged-poster" />
+          ) : (
+            <img src={enlargedImage.src} alt={enlargedImage.alt} onClick={event => event.stopPropagation()} />
+          )}
         </div>
       )}
     </div>

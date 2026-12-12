@@ -18,6 +18,7 @@ from app.services.recommendation_jobs import RecommendationJobManager
 from app.services.telegram_delivery import TelegramDeliveryService
 from app.services.api_credentials import APICredentialsService
 from app.services.filmography import FilmographyService
+from app.services.people_refresh import PeopleRefresh
 from app.services.movie_download import MovieDownloadService
 from app.services.preset_builder_jobs import PresetBuilderJobs
 
@@ -43,6 +44,7 @@ def create_app(
         )
         application.state.people_repository = PeopleRepository(database)
         application.state.filmography = FilmographyService(application.state.people_repository)
+        application.state.people_refresh = PeopleRefresh(application.state.people_repository)
         application.state.recommendation_sessions = RecommendationSessionStore()
         application.state.recommendation_jobs = RecommendationJobManager()
         application.state.library_import_jobs = RecommendationJobManager(
@@ -65,6 +67,7 @@ def create_app(
             yield
         finally:
             preset_builder.stop()
+            application.state.people_refresh.stop()
             application.state.media_sync_jobs.cancel_active()
 
     application = FastAPI(

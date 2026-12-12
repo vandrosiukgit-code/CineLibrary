@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import {
   availabilityLabels, initialFilters, personalRatings, sortGroups, sortKey, watchLabels,
-  type CatalogSort, type Filters, type GenreOption,
+  type CatalogSearchFields, type CatalogSort, type Filters, type GenreOption,
 } from '../data/catalogFilters'
 import './CatalogControls.css'
 
@@ -124,8 +124,9 @@ export function CatalogGenresMenu({ genres, value, change }: {
   )
 }
 
-export function CatalogControls({ f, change, genres, search, setSearch, sort, setSort }: {
+export function CatalogControls({ f, change, genres, search, setSearch, searchFields, setSearchFields, sort, setSort }: {
   f: Filters; change: (f: Filters) => void; genres: GenreOption[]; search: string; setSearch: (s: string) => void
+  searchFields: CatalogSearchFields; setSearchFields: (fields: CatalogSearchFields) => void
   sort: CatalogSort; setSort: (s: CatalogSort) => void
 }) {
   function single(key: 'availability'|'watch', label: string, options: [string, string, (keyof typeof icons)?, string?][]) {
@@ -162,8 +163,18 @@ export function CatalogControls({ f, change, genres, search, setSearch, sort, se
     setError('')
   }
   return <div className="catalog-controls"><div className="catalog-search-row">
-    <label><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg>
-      <input aria-label="Поиск фильмов" type="search" placeholder="Название, актёр или режиссёр" value={search} onChange={e => setSearch(e.target.value)}/></label>
+    <div className="catalog-search-field">
+      <label><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg>
+        <input aria-label="Поиск фильмов" type="search" placeholder="Поиск фильмов"
+          value={search} onChange={e => setSearch(e.target.value)} />
+      </label>
+      <div className="catalog-search-options" role="group" aria-label="Область поиска">
+        <label><input type="checkbox" checked={searchFields.title} disabled={!searchFields.people}
+          onChange={e => setSearchFields({ ...searchFields, title: e.target.checked })} />По названию фильма</label>
+        <label><input type="checkbox" checked={searchFields.people} disabled={!searchFields.title}
+          onChange={e => setSearchFields({ ...searchFields, people: e.target.checked })} />По людям</label>
+      </div>
+    </div>
     <CatalogSortMenu sort={sort} change={s => {setSort(s); try {localStorage.setItem(sortKey,s)} catch { /* Session selection still applies. */ }}}/>
   </div><div className="catalog-filter-row">
     <CatalogCategoryMenu category={f.category} change={category => change({ ...f, category })} />

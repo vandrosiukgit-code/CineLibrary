@@ -109,6 +109,7 @@ class MovieRepository:
         search: str | None = None,
         watched: bool | None = None,
         personal_library: bool = False,
+        include_media: bool = False,
         in_wishlist: bool | None = None,
         availability: str | None = None,
         genre: str | None = None,
@@ -122,9 +123,12 @@ class MovieRepository:
         clauses: list[str] = []
         parameters: list[Any] = []
 
-        include_reserved = not personal_library and availability in {"available", "downloading"}
+        include_reserved = not personal_library and (include_media or availability in {"available", "downloading"})
         if personal_library:
             clauses.append("ud.library_owner_id = ?")
+            parameters.append(LOCAL_LIBRARY_OWNER_ID)
+        elif include_media:
+            clauses.append(f"(ud.library_owner_id = ? OR {MOVIE_AVAILABILITY_SQL} IN ('available', 'downloading'))")
             parameters.append(LOCAL_LIBRARY_OWNER_ID)
         elif not include_reserved:
             clauses.append("ud.movie_id IS NOT NULL")
@@ -215,9 +219,9 @@ class MovieRepository:
                 connection.execute("DELETE FROM movie_tags WHERE movie_id = ?", (movie_id,))
             return bool(removed)
 
-    def get_movie(self, movie_id: int) -> dict[str, Any] | None:
+    def get_movie(self, movie_id: int, *, include_reserved: bool = False) -> dict[str, Any] | None:
         with self.database.connect() as connection:
-            return self._get_movie(connection, movie_id)
+            return self._get_movie(connection, movie_id, include_reserved=include_reserved)
 
     def list_genres(self, *, watched: bool | None = None, personal_library: bool = False) -> list[str]:
         clauses = []

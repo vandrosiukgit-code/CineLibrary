@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { PosterButton, type ImagePreview } from './Poster'
 import {
   collectGenreOptions, compareCatalogNames, compareNullableNumbers,
   matchesCategory, matchesFilterSearch, matchesGenres, normalizeFilterSearch,
@@ -49,12 +50,13 @@ function collectEntries(items: PersonFilmographyItem[]) {
   return Array.from(entries.values())
 }
 
-export function PersonFilmography({ items, onEnterRow, onLeaveRow, onOpenRow, onOpenPreview, previewKey }: {
+export function PersonFilmography({ items, onEnterRow, onLeaveRow, onOpenRow, onOpenPreview, onEnlargePoster, previewKey }: {
   items: PersonFilmographyItem[]
   onEnterRow: (anchor: HTMLElement, work: PersonFilmographyItem) => void
   onLeaveRow: () => void
   onOpenRow: (row: HTMLButtonElement, work: PersonFilmographyItem) => void
   onOpenPreview: (anchor: HTMLElement, trigger: HTMLButtonElement, work: PersonFilmographyItem) => void
+  onEnlargePoster: (image: ImagePreview) => void
   previewKey?: string
 }) {
   const [filters, setFilters] = useState(initialFilters)
@@ -138,9 +140,7 @@ export function PersonFilmography({ items, onEnterRow, onLeaveRow, onOpenRow, on
             }}>
           <button type="button" className="filmography-item filmography-item-link"
             onClick={event => onOpenRow(event.currentTarget, work)}>
-            {work.posterUrl ? <img src={work.posterUrl} alt="" loading="lazy" /> : (
-              <span className="filmography-poster-fallback">Нет постера</span>
-            )}
+            <span className="filmography-poster-fallback">{work.posterUrl ? null : 'Нет постера'}</span>
             <span className="filmography-info">
               <strong>{work.title}</strong>
               <small>{work.releaseYear ?? 'Год неизвестен'} · {work.mediaType === 'tv' ? 'Сериал' : 'Фильм'}</small>
@@ -155,6 +155,8 @@ export function PersonFilmography({ items, onEnterRow, onLeaveRow, onOpenRow, on
             </span>
             <span className="filmography-row-arrow" aria-hidden="true">›</span>
           </button>
+          {work.posterUrl && <PosterButton src={work.posterUrl} title={work.title} context="filmography"
+            className="image-zoom-button filmography-poster-button" onEnlarge={onEnlargePoster} />}
           <button type="button" className="filmography-preview-trigger"
             aria-label={`Предпросмотр: ${work.title}`} aria-haspopup="dialog"
             aria-expanded={previewKey === key} title="Предпросмотр"

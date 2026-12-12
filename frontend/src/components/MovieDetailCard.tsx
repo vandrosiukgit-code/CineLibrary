@@ -1,6 +1,7 @@
 import type { Ref } from 'react'
 import type { DownloadReviewDecision, DownloadReviewItem, MovieView, TasteTagDefinition } from '../data/movieApi'
 import { DownloadReviewActions, type DownloadFeedback } from './DownloadReviewActions'
+import { PosterButton, type ImagePreview } from './Poster'
 import type { MovieCredit } from '../data/movieCatalog'
 
 import type { FilmographyWork } from '../data/personApi'
@@ -22,7 +23,7 @@ interface PersonalEditor {
 interface CommonProps {
   actions: {
     onClose: () => void
-    onEnlargePoster: (src: string, alt: string) => void
+    onEnlargePoster: (image: ImagePreview) => void
     onRequestDownload: (tmdbId: number) => void
     onDownloadReview: (attempt: DownloadReviewItem, decision: DownloadReviewDecision) => void
   }
@@ -96,18 +97,8 @@ export function MovieDetailCard(props: MovieDetailCardProps) {
         <div className="movie-modal-top">
           <div className="movie-modal-poster-wrap">
             {poster ? (
-              <button
-                type="button"
-                className="image-zoom-button"
-                onClick={() => actions.onEnlargePoster(poster, movie.title)}
-                aria-label={`Увеличить постер фильма ${movie.title}`}
-              >
-                <img
-                  className="movie-modal-poster"
-                  src={poster}
-                  alt={movie.title}
-                />
-              </button>
+              <PosterButton src={poster} title={movie.title} context="detail"
+                imageClassName="movie-modal-poster" onEnlarge={actions.onEnlargePoster} />
             ) : (
               <div className="movie-modal-poster movie-modal-poster-fallback">
                 Постер отсутствует

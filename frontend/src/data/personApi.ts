@@ -57,6 +57,16 @@ export async function loadPerson(
   return (await response.json()) as PersonRecord
 }
 
+export async function resolveMoviePerson(movieId: number, creditId: number, signal: AbortSignal): Promise<number> {
+  const response = await fetch(`/api/movies/${movieId}/credits/${creditId}/person`, { method: 'POST', signal })
+  if (!response.ok) {
+    const error = await response.json().catch(() => null) as { detail?: string } | null
+    throw new Error(error?.detail || 'Не удалось найти участника фильма.')
+  }
+  const result = await response.json() as { personId: number }
+  return result.personId
+}
+
 export async function loadFilmographyWork(
   mediaType: FilmographyWork['mediaType'],
   tmdbId: number,

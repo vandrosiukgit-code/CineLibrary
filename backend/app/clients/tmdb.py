@@ -3,6 +3,10 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from threading import Lock
+from time import monotonic
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -13,10 +17,18 @@ class TMDBConfigurationError(RuntimeError):
     pass
 
 
+class TMDBBackgroundBusy(RuntimeError):
+    pass
+
+
 class TMDBAPIError(RuntimeError):
-    def __init__(self, message: str, *, status_code: int | None = None, user_message: str | None = None) -> None:
+    def __init__(
+        self, message: str, *, status_code: int | None = None,
+        user_message: str | None = None, retry_after: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after = retry_after
         if user_message is None:
             user_message = {
                 401: "TMDB отклонил доступ. Проверьте ключ TMDB в настройках.",
@@ -28,6 +40,26 @@ class TMDBAPIError(RuntimeError):
 
 Transport = Callable[[str, dict[str, str], float], Any]
 
+_request_lock = Lock()
+_foreground_requests = 0
+_background_request = False
+_background_paused_until = 0.0
+
+
+def retry_after_seconds(value: str | None) -> float | None:
+    if value is None:
+        return None
+    value = value.strip()
+    try:
+        if value.isascii() and value.isdecimal():
+            return float(int(value))
+        until = parsedate_to_datetime(value)
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return max(0.0, (until - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return None
+
 
 def _default_transport(
     url: str, headers: dict[str, str], timeout: float
@@ -37,7 +69,11 @@ def _default_transport(
         with urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
     except HTTPError as error:
-        raise TMDBAPIError(f"TMDB API returned HTTP {error.code}", status_code=error.code) from error
+        raise TMDBAPIError(
+            f"TMDB API returned HTTP {error.code}",
+            status_code=error.code,
+            retry_after=error.headers.get("Retry-After") if error.headers else None,
+        ) from error
     except (URLError, TimeoutError, json.JSONDecodeError) as error:
         raise TMDBAPIError("TMDB API request failed") from error
 
@@ -147,25 +183,50 @@ class TMDBClient:
     def get_tv_recommendation_details(self, tmdb_id: int) -> dict[str, Any]:
         return self._get(f"/tv/{tmdb_id}", {"language": "ru-RU", "append_to_response": "content_ratings"})
 
-    def get_person_bundle(self, person_id: int) -> dict[str, Any]:
+    def get_person_bundle(self, person_id: int, *, background: bool = False) -> dict[str, Any]:
         return self._get(
             f"/person/{person_id}",
             {
                 "language": "ru-RU",
                 "append_to_response": "external_ids,movie_credits,translations",
             },
+            background=background,
         )
 
-    def _get(self, path: str, parameters: dict[str, Any]) -> Any:
+    def _get(self, path: str, parameters: dict[str, Any], *, background: bool = False) -> Any:
+        global _foreground_requests, _background_request, _background_paused_until
+
         url = f"{self.base_url}{path}?{urlencode(parameters)}"
-        return self.transport(
-            url,
-            {
-                "Authorization": f"Bearer {self.read_access_token}",
-                "Accept": "application/json",
-            },
-            self.timeout,
-        )
+        with _request_lock:
+            if background:
+                if _foreground_requests or _background_request or monotonic() < _background_paused_until:
+                    raise TMDBBackgroundBusy
+                _background_request = True
+            else:
+                _foreground_requests += 1
+        try:
+            return self.transport(
+                url,
+                {
+                    "Authorization": f"Bearer {self.read_access_token}",
+                    "Accept": "application/json",
+                },
+                min(self.timeout, 10) if background else self.timeout,
+            )
+        except TMDBAPIError as error:
+            if not background and error.status_code == 429:
+                delay = retry_after_seconds(error.retry_after)
+                with _request_lock:
+                    _background_paused_until = max(
+                        _background_paused_until, monotonic() + (60 if delay is None else delay),
+                    )
+            raise
+        finally:
+            with _request_lock:
+                if background:
+                    _background_request = False
+                else:
+                    _foreground_requests -= 1
 
     @staticmethod
     def _candidate(item: dict[str, Any], media_type: str = "movie") -> dict[str, Any]:

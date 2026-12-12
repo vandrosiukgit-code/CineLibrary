@@ -27,6 +27,7 @@ export interface LibraryOptions {
   sort: LibrarySort
   availability?: AvailabilityStatus | ''
   personalLibrary?: boolean
+  includeMedia?: boolean
 }
 
 export type TmdbGenreDictionary = Record<'movie' | 'tv', { id: number; name: string; canonicalName?: string }[]>
@@ -357,6 +358,7 @@ export async function loadMovies(
 ): Promise<MovieView[]> {
   const parameters = new URLSearchParams()
   parameters.set('personalLibrary', String(options.personalLibrary ?? true))
+  if (options.includeMedia) parameters.set('includeMedia', 'true')
   if (search.trim()) parameters.set('search', search.trim())
   if (filter === 'high-rated') parameters.set('personalRatingMin', '4')
   if (filter === 'rewatch') parameters.set('tagCode', 'outcome:rewatch')

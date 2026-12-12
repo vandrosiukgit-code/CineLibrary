@@ -178,10 +178,16 @@ export function matchesGenres(
   return filter.allGenres ? filter.genres.every(hasGenre) : filter.genres.some(hasGenre)
 }
 
-export function matchesCatalog(m: MovieView, f: Filters, search: string, keyFor = genreKey) {
+export type CatalogSearchFields = { title: boolean; people: boolean }
+
+export function matchesCatalog(
+  m: MovieView, f: Filters, search: string, keyFor = genreKey,
+  fields: CatalogSearchFields = { title: true, people: true },
+) {
   const needle = normalizeFilterSearch(search)
-  return (!needle || matchesFilterSearch(needle,
-    [m.title, m.originalTitle, ...m.people.flatMap(p => [p.displayName, p.canonicalName])]))
+  return (!needle
+    || (fields.title && matchesFilterSearch(needle, [m.title, m.originalTitle]))
+    || (fields.people && matchesFilterSearch(needle, m.people.flatMap(p => [p.displayName, p.canonicalName]))))
     && matchesCategory(f.category, m.mediaType, m.documentary)
     && matchesGenres(m.genreDetails, f, keyFor)
     && (!f.availability || catalogAvailability(m.availability) === f.availability)

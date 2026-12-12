@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
+from unicodedata import normalize
 
 from app.clients.tmdb import TMDBAPIError, TMDBClient
 from app.repositories.people import PeopleRepository
@@ -51,13 +52,51 @@ class PeopleSynchronizer:
             summary["links_updated"] += 1
         return summary
 
-    def selected_credits(self, credits: dict[str, Any]) -> list[dict[str, Any]]:
+    def resolve_credit(self, movie_id: int, credit_id: int, tmdb_id: int, stored: dict[str, Any]) -> int | None:
+        def normalized(value: str) -> str:
+            return " ".join(normalize("NFKC", value).casefold().split())
+
+        response = self.tmdb.get_movie_credits(tmdb_id)
+        saved_credit_id = stored["tmdb_credit_id"]
+        if saved_credit_id:
+            response = {
+                group: [entry for entry in response.get(group, []) if entry.get("credit_id") == saved_credit_id]
+                for group in ("cast", "crew")
+            }
+        names = {normalized(stored["canonical_name"]), normalized(stored["display_name"])} - {""}
+        candidates = {}
+        for credit in self.selected_credits(response, actor_limit=None):
+            if credit["credit_type"] != stored["credit_type"]:
+                continue
+            person_id = credit["tmdb_person_id"]
+            if type(person_id) is not int or person_id <= 0:
+                continue
+            aliases = {normalized(name) for name in (credit["name"], credit["original_name"]) if isinstance(name, str)}
+            if saved_credit_id or not names.isdisjoint(aliases):
+                candidates[person_id] = credit
+        if len(candidates) != 1:
+            return None
+        tmdb_person_id, matched_credit = next(iter(candidates.items()))
+        person = self.repository.find_by_tmdb_id(tmdb_person_id)
+        if person is None:
+            profile = self.tmdb.get_person_profile(tmdb_person_id)
+            if (
+                type(profile.get("id")) is not int or profile["id"] != tmdb_person_id
+                or not isinstance(profile.get("name"), str) or not profile["name"].strip()
+            ):
+                raise TMDBAPIError("TMDB returned an invalid person profile")
+            person_id, _ = self.repository.upsert_person(profile)
+        else:
+            person_id = person["id"]
+        return self.repository.attach_movie_credit(movie_id, credit_id, person_id, matched_credit)
+
+    def selected_credits(self, credits: dict[str, Any], *, actor_limit: int | None = 10) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         seen: set[tuple[int, str]] = set()
         actors = sorted(
             credits.get("cast", []), key=lambda item: item.get("order", 9999)
         )
-        for order, person in enumerate(actors[:10]):
+        for order, person in enumerate(actors[:actor_limit]):
             self._append(result, seen, person, "actor", order)
 
         roles = {
@@ -92,6 +131,7 @@ class PeopleSynchronizer:
             {
                 "tmdb_person_id": person_id,
                 "name": name,
+                "original_name": person.get("original_name"),
                 "credit_type": role,
                 "sort_order": order,
                 "credit_id": person.get("credit_id"),

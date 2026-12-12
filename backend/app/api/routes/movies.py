@@ -10,6 +10,7 @@ from app.repositories.movies import (
     MovieAlreadyExistsError,
     MovieRepository,
     UnknownTasteTagError,
+    tmdb_source_types,
 )
 from app.services.people_sync import PeopleSynchronizer
 from app.schemas.movies import (
@@ -62,6 +63,7 @@ def list_movies(
     search: Annotated[str | None, Query(max_length=200)] = None,
     watched: bool | None = None,
     personal_library: bool = Query(False, alias="personalLibrary"),
+    include_media: bool = Query(False, alias="includeMedia"),
     in_wishlist: bool | None = Query(default=None, alias="inWishlist"),
     availability: AvailabilityStatus | None = None,
     genre: str | None = None,
@@ -84,6 +86,7 @@ def list_movies(
         search=search,
         watched=watched,
         personal_library=personal_library,
+        include_media=include_media,
         in_wishlist=in_wishlist,
         availability=availability,
         genre=genre,
@@ -161,6 +164,33 @@ def list_tmdb_genres(request: Request):
         raise HTTPException(status_code=503, detail="Для справочника жанров нужен доступ к TMDB") from error
     except TMDBAPIError as error:
         raise HTTPException(status_code=502, detail="Не удалось загрузить справочник жанров TMDB") from error
+
+
+@router.post("/{movie_id}/credits/{credit_id}/person")
+def resolve_movie_person(movie_id: int, credit_id: int, request: Request) -> dict[str, int]:
+    people = request.app.state.people_repository
+    credit = people.get_movie_credit(movie_id, credit_id)
+    if credit is None:
+        raise HTTPException(status_code=404, detail="Участник не найден в карточке фильма.")
+    if credit["person_id"] is not None:
+        return {"personId": credit["person_id"]}
+    movie = get_repository(request).get_movie(movie_id, include_reserved=True)
+    if movie is None or not movie["tmdb_id"] or "tv" in tmdb_source_types(movie):
+        raise HTTPException(status_code=409, detail="Для поиска участника нужна связанная карточка фильма в TMDB.")
+    try:
+        tmdb = TMDBClient.from_environment()
+    except (TMDBConfigurationError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="Проверьте настройки доступа к TMDB.") from error
+    try:
+        person_id = PeopleSynchronizer(tmdb, people).resolve_credit(movie_id, credit_id, movie["tmdb_id"], credit)
+    except TMDBAPIError as error:
+        detail = error.user_message if error.status_code in (401, 403) else "Не удалось загрузить данные участника из TMDB."
+        raise HTTPException(status_code=502, detail=detail) from error
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise HTTPException(status_code=502, detail="Не удалось обработать данные участника из TMDB.") from error
+    if person_id is None:
+        raise HTTPException(status_code=409, detail="Не удалось однозначно найти участника в составе фильма в TMDB.")
+    return {"personId": person_id}
 
 
 @router.delete("/{movie_id}/library-entry", status_code=204)

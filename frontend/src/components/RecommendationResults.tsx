@@ -5,6 +5,7 @@ import {
 } from '../data/movieApi'
 import type { RecommendationResponse, TemporaryRecommendation } from '../data/recommendationApi'
 import { DownloadReviewActions } from './DownloadReviewActions'
+import { PosterButton, type ImagePreview } from './Poster'
 
 const MAX_DOWNLOAD_SELECTION = 5
 
@@ -14,6 +15,7 @@ interface Props {
   knownMovies: MovieView[]
   activeDownloadIds: ReadonlySet<number>
   onDownloadsConfirmed: (ids: number[]) => void
+  onEnlargePoster: (image: ImagePreview) => void
   onBack: () => void
 }
 
@@ -67,7 +69,7 @@ function FitBreakdown({ recommendation }: { recommendation: TemporaryRecommendat
   )
 }
 
-export function RecommendationResults({ result, requestedCount, knownMovies, activeDownloadIds, onDownloadsConfirmed, onBack }: Props) {
+export function RecommendationResults({ result, requestedCount, knownMovies, activeDownloadIds, onDownloadsConfirmed, onEnlargePoster, onBack }: Props) {
   const [selected, setSelected] = useState<number[]>([])
   const [isSending, setIsSending] = useState(false)
   const [notice, setNotice] = useState('')
@@ -160,7 +162,9 @@ export function RecommendationResults({ result, requestedCount, knownMovies, act
     const unavailableReason = recommendation.mediaType === 'tv' ? null : downloadUnavailableReason(recommendation)
     return (
       <article key={id}>
-        {poster ? <img src={poster} alt={suggestion.title} /> : <div className="temporary-poster-fallback">Нет постера</div>}
+        {poster ? <PosterButton src={poster} title={suggestion.title} context="recommendation"
+          className="image-zoom-button temporary-poster-button" onEnlarge={onEnlargePoster} />
+          : <div className="temporary-poster-fallback">Нет постера</div>}
         <div className="temporary-recommendation-body">
           <div className="temporary-recommendation-heading">
             <div>

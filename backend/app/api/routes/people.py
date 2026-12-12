@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Path, Query, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, Request
 
 from app.clients.tmdb import TMDBAPIError, TMDBConfigurationError, TMDBClient
 from app.repositories.people import PeopleRepository
@@ -16,10 +16,12 @@ def get_repository(request: Request) -> PeopleRepository:
 
 
 @router.get("/{person_id}", response_model=PersonRead, response_model_by_alias=True)
-def get_person(person_id: int, request: Request):
-    person = request.app.state.filmography.get_person(person_id)
+def get_person(person_id: int, request: Request, background_tasks: BackgroundTasks):
+    filmography = request.app.state.filmography
+    person = filmography.get_person(person_id)
     if person is None:
         raise HTTPException(status_code=404, detail="Person not found")
+    background_tasks.add_task(request.app.state.people_refresh.run, person_id, filmography.save_refreshed_person)
     return person
 
 

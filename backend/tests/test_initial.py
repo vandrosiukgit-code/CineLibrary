@@ -142,6 +142,42 @@ def test_catalog_navigation_filters_search_people_and_sort(client):
     )
 
 
+def test_any_availability_includes_personal_movies_disk_and_active_downloads_once(client):
+    with client.app.state.movie_repository.database.connect() as db:
+        db.executemany(
+            """INSERT INTO movies (id, title, original_title, release_year)
+               VALUES (?, ?, ?, 2016)""",
+            [
+                (166, "Пассажиры", "Passengers"), (167, "Идёт загрузка", "Downloading"),
+                (168, "Зарезервированная карточка", "Reserved"),
+                (169, "Личный фильм без файла", "Personal"),
+            ],
+        )
+        db.executemany(
+            """INSERT INTO movie_files (movie_id, file_path, file_format, scan_root, status, observation)
+               VALUES (?, ?, 'video', 'D:/demo', ?, 'copy')""",
+            [(166, "D:/demo/passengers.mkv", "available"), (167, "D:/demo/movie.part", "downloading")],
+        )
+        db.execute("INSERT INTO movie_user_data (movie_id, library_owner_id) VALUES (169, 1)")
+
+    scope = {"personalLibrary": False, "includeMedia": True}
+    all_movies = client.get("/api/movies", params=scope)
+    assert all_movies.status_code == 200
+    movies = all_movies.json()
+    ids = [movie["id"] for movie in movies]
+    assert len(ids) == len(set(ids))
+    assert {166, 167, 169} <= set(ids) and 168 not in ids
+    for params in (scope, {"availability": "available"}):
+        matches = client.get("/api/movies", params={**params, "search": "Пассажиры"}).json()
+        assert [(movie["id"], movie["inLibrary"]) for movie in matches] == [(166, False)]
+    assert client.get("/api/movies", params={"search": "Пассажиры", "personalLibrary": True}).json() == []
+
+    with client.app.state.movie_repository.database.connect() as db:
+        db.execute("INSERT INTO movie_user_data (movie_id, library_owner_id) VALUES (166, 1)")
+    matches = client.get("/api/movies", params={**scope, "search": "Пассажиры"}).json()
+    assert [(movie["id"], movie["inLibrary"]) for movie in matches] == [(166, True)]
+
+
 def test_personal_data_can_be_updated_without_changing_metadata(client):
     original = client.get("/api/movies/3").json()
 
