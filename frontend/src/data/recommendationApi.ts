@@ -255,9 +255,10 @@ export async function loadRecommendationConstraintTags(signal: AbortSignal): Pro
 }
 
 export async function loadRecommendationPresets(
+  kind: ConfiguratorPresetSettings['kind'],
   signal: AbortSignal,
 ): Promise<Array<PersonalRecommendationPreset | ConfiguratorPreset>> {
-  const response = await fetch(`${API_URL}/configurator-presets`, { signal })
+  const response = await fetch(`${API_URL}/configurator-presets?kind=${kind}`, { signal })
   if (!response.ok) throw await readError(response, 'Не удалось загрузить личные пресеты')
   return (await response.json()) as Array<PersonalRecommendationPreset | ConfiguratorPreset>
 }

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
+from typing import Literal
 from unicodedata import normalize
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -158,20 +159,24 @@ class RecommendationPresetRepository:
         self.database = database
         self.owner_id = owner_id
 
-    def list(self, *, scoped: bool = False) -> list[RecommendationPresetRead | ScopedPresetRead]:
+    def list(
+        self, *, scoped: bool = False, kind: Literal["emotional", "technical"] | None = None,
+        include_ai: bool = True,
+    ) -> list[RecommendationPresetRead | ScopedPresetRead]:
         with closing(self.database.connect()) as connection:
             rows = connection.execute(
                 f"""
                 SELECT {PRESET_COLUMNS}
                 FROM recommendation_presets AS preset
-                WHERE owner_id = ? AND (origin <> 'ai' OR ai_active = 1) AND (
+                WHERE owner_id = ? AND (origin <> 'ai' OR (? AND ai_active = 1))
+                    AND (? IS NULL OR kind IN ('legacy', ?)) AND (
                     (? AND (schema_version > 1 OR NOT EXISTS (
                         SELECT 1 FROM recommendation_preset_legacy_archive WHERE id = preset.id
                     ))) OR (NOT ? AND schema_version = 1)
                 )
                 ORDER BY name_key, id
                 """,
-                (self.owner_id, scoped, scoped),
+                (self.owner_id, include_ai, kind, kind, scoped, scoped),
             ).fetchall()
         return [_read_preset(row) for row in rows]
 

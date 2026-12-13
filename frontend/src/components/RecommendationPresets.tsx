@@ -6,7 +6,7 @@ import {
 
 export type PresetOption = Pick<ConfiguratorPreset, 'id' | 'name' | 'preset' | 'version'> & {
   origin: ConfiguratorPreset['origin'] | 'builtin'
-} & Partial<Pick<ConfiguratorPreset, 'schemaVersion' | 'staleTagIds' | 'staleFields' | 'aiDetails'>>
+} & Partial<Pick<ConfiguratorPreset, 'schemaVersion' | 'staleTagIds' | 'staleFields'>>
 
 function isEditablePreset(preset: PresetOption) {
   return preset.origin === 'user' && preset.schemaVersion !== undefined
@@ -74,14 +74,12 @@ export function RecommendationPresets({
   const [busy, setBusy] = useState(false)
   const selected = presets.find(preset => preset.id === selectedId) ?? builtins?.find(preset => preset.id === selectedId)
   const activePersonal = presets.find(preset => preset.id === active?.id && isEditablePreset(preset))
-  const aiPresets = presets.filter(preset => preset.origin === 'ai')
-
   useEffect(() => {
     const controller = new AbortController()
-    loadRecommendationPresets(controller.signal).then(items => {
+    loadRecommendationPresets(kind, controller.signal).then(items => {
       if (!controller.signal.aborted) {
         setPresets(items.flatMap((item): PresetOption[] => 'preset' in item
-          ? item.preset.kind === kind ? [item] : []
+          ? item.origin === 'user' && item.preset.kind === kind ? [item] : []
           : [{ ...projectLegacy(item, kind), origin: 'user', schemaVersion: undefined,
             staleTagIds: item.staleTagIds, staleFields: item.staleFields }]))
         setLoadState('done')
@@ -178,9 +176,6 @@ export function RecommendationPresets({
           <optgroup label="Встроенные пресеты">
             {builtins?.map(preset => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
           </optgroup>
-          {aiPresets.length > 0 && <optgroup label="AI-пресеты">
-            {aiPresets.map(preset => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
-          </optgroup>}
           <optgroup label="Мои пресеты">
             {presets.filter(preset => preset.origin === 'user').map(preset => (
               <option key={preset.id} value={preset.id}>
@@ -194,10 +189,6 @@ export function RecommendationPresets({
         onClick={() => selected && requestApply(selected)}>Применить</button>
     </div>
     {active && <p>{`Пресет «${active.name}»`}{draftChanged && ' · изменения в черновике'}</p>}
-    {selected?.origin === 'ai' && selected.aiDetails && <div>
-      <p>{selected.aiDetails.description}</p>
-      <p>{selected.aiDetails.rationale}</p>
-    </div>}
     {loadState === 'loading' && <p role="status">Загружаем пресеты…</p>}
     {loadState === 'error' && <div className="recommendation-preset-actions">
       <p role="alert">Не удалось загрузить пресеты.</p>
@@ -229,7 +220,7 @@ export function RecommendationPresets({
       busy={busy} close={() => setAction(null)}>
       <form onSubmit={event => { event.preventDefault(); void confirm() }}>
         {action.kind === 'apply' && <>
-          <p>{`Применить «${action.preset.name}» и заменить настройки этой вкладки?`}</p>
+          <p>{`Применить «${action.preset.name}» и заменить текущие настройки подбора?`}</p>
         </>}
         {action.kind === 'delete' && <p>{`Удалить «${action.preset.name}»?`}</p>}
         {staleValues.length > 0 && ['apply', 'copy', 'update'].includes(action.kind) &&

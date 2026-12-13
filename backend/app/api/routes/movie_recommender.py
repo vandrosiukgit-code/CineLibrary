@@ -1,5 +1,5 @@
 from hashlib import sha256
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -128,8 +128,10 @@ def delete_preset(preset_id: UUID, request: Request) -> None:
 
 
 @router.get("/configurator-presets", response_model=list[RecommendationPresetRead | ScopedPresetRead])
-def list_configurator_presets(request: Request):
-    return _personal_presets(request).list(scoped=True)
+def list_configurator_presets(
+    request: Request, kind: Literal["emotional", "technical"] | None = None, include_ai: bool = False,
+):
+    return _personal_presets(request).list(scoped=True, kind=kind, include_ai=include_ai)
 
 
 @router.post("/configurator-presets", response_model=ScopedPresetRead, status_code=201)

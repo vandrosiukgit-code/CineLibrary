@@ -92,6 +92,8 @@ def test_configurator_presets_preserve_legacy_snapshot_and_isolate_new_kinds(tmp
         assert client.patch(mood_path, json={"name": "Кино", "preset": tech_payload}).status_code == 404
         assert client.patch(mood_path, json={"name": "Кино"}).json()["name"] == "Кино"
         assert len(client.get(CONFIGURATOR_PRESETS).json()) == 4
+        mood_presets = client.get(CONFIGURATOR_PRESETS, params={"kind": "emotional"}).json()
+        assert {item["id"] for item in mood_presets} == {mood.json()["id"], migrated["emotional"]["id"]}
         assert client.get(PRESETS).json() == [legacy]
         assert client.delete(f"{CONFIGURATOR_PRESETS}/{legacy_id}").status_code == 404
         assert client.delete(mood_path).status_code == 204
@@ -127,7 +129,8 @@ def test_ai_preset_is_read_only_and_user_copy_has_its_own_version(tmp_path):
                    VALUES (?, 1, 'AI подборка', 'ai подборка', 2, ?, 'technical', 'ai', 4,
                            '2026-12-12T12:00:00Z', '2026-12-12T12:01:00Z')""", (ai_id, source),
             )
-        [ai_preset] = client.get(CONFIGURATOR_PRESETS).json()
+        assert client.get(CONFIGURATOR_PRESETS).json() == []
+        [ai_preset] = client.get(CONFIGURATOR_PRESETS, params={"include_ai": True}).json()
         assert ai_preset["origin"] == "ai" and ai_preset["version"] == 4
         assert client.patch(f"{CONFIGURATOR_PRESETS}/{ai_id}", json={"name": "Правка"}).status_code == 404
         assert client.delete(f"{CONFIGURATOR_PRESETS}/{ai_id}").status_code == 404
@@ -145,7 +148,8 @@ def test_ai_preset_is_read_only_and_user_copy_has_its_own_version(tmp_path):
         assert updated["version"] == 2 and updated["createdAt"] == copy["createdAt"]
         assert updated["preset"]["settings"]["subgenres"] == ["Камерная сатира"]
     with TestClient(create_app(database.path)) as client:
-        by_id = {item["id"]: item for item in client.get(CONFIGURATOR_PRESETS).json()}
+        assert client.get(CONFIGURATOR_PRESETS).json() == [updated]
+        by_id = {item["id"]: item for item in client.get(CONFIGURATOR_PRESETS, params={"include_ai": True}).json()}
         assert by_id == {ai_id: ai_preset, copy["id"]: updated}
 
 

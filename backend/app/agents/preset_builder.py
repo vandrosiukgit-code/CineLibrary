@@ -117,7 +117,7 @@ class PresetBuilder:
 
     @staticmethod
     def ready() -> bool:
-        return getenv("CINELIBRARY_PRESET_BUILDER", "1") != "0" and bool(getenv("GEMINI_API_KEY", "").strip())
+        return getenv("CINELIBRARY_PRESET_BUILDER", "0") == "1" and bool(getenv("GEMINI_API_KEY", "").strip())
 
     def _genome_summary(self, work: dict) -> dict:
         if work["mediaType"] != "movie":

@@ -184,7 +184,7 @@ def test_publication_versions_history_and_retries_keep_prior_collection(tmp_path
 def test_startup_checks_credentials_and_runs_queued_generation_with_fake_provider(tmp_path, monkeypatch):
     database = setup_library(tmp_path)
     monkeypatch.setenv("CINELIBRARY_PRESET_MIN_WATCHED", "1")
-    monkeypatch.setenv("CINELIBRARY_PRESET_BUILDER", "0")
+    monkeypatch.delenv("CINELIBRARY_PRESET_BUILDER", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "test-only")
     generated = Event()
 
@@ -209,7 +209,8 @@ def test_startup_checks_credentials_and_runs_queued_generation_with_fake_provide
         deadline = monotonic() + 5
         while not history(database) and monotonic() < deadline:
             sleep(0.01)
-        [published] = client.get("/api/agents/movie-recommender/configurator-presets").json()
+        response = client.get("/api/agents/movie-recommender/configurator-presets", params={"include_ai": True})
+        [published] = response.json()
         assert published["origin"] == "ai" and published["aiDetails"]["description"] == "Камерные истории"
         brain.generate_json.assert_called_once()
 
