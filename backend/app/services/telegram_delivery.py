@@ -302,28 +302,69 @@ class TelegramDeliveryService:
             raise TelegramDeliveryError(str(data.get("description", "Ошибка Telegram")))
         return int(data["result"]["message_id"])
 
-    def find_private_chats(self, bot_token: str | None = None) -> list[dict[str, str]]:
+    def lookup_recipient(
+        self, chat_id: str | None = None, bot_token: str | None = None
+    ) -> dict[str, str | None]:
+        token = (bot_token or "").strip()
+        if chat_id is not None and not chat_id.strip():
+            raise TelegramConfigurationError("Укажите Chat ID")
+        if not token or chat_id is None:
+            saved_token, saved_chat_id = self._credentials()
+            token = token or saved_token
+            if chat_id is None:
+                chat_id = saved_chat_id
+
+        data = self._call(token, "getChat", {"chat_id": chat_id.strip()})
+        chat = data.get("result") if isinstance(data, dict) and data.get("ok") is True else None
+        if (
+            not isinstance(chat, dict)
+            or type(chat.get("id")) is not int
+            or chat.get("type") not in ("private", "group", "supergroup", "channel")
+        ):
+            raise TelegramDeliveryError("Не удалось определить получателя")
+
+        def chat_text(key: str) -> str | None:
+            value = chat.get(key)
+            return (value.strip() or None) if isinstance(value, str) else None
+
+        chat_type = chat["type"]
+        name = (
+            " ".join(filter(None, (chat_text("first_name"), chat_text("last_name")))) or None
+            if chat_type == "private"
+            else chat_text("title")
+        )
+        return {
+            "chat_id": str(chat["id"]),
+            "name": name,
+            "username": chat_text("username"),
+            "type": chat_type,
+        }
+
+    def find_chats(self, bot_token: str | None = None) -> list[dict[str, str]]:
         token = (bot_token or "").strip() or self._credentials()[0]
-        me = self._call(token, "getMe")
+        me = self._call(token, "getMe", {})
         if not me.get("ok"):
             raise TelegramConfigurationError("Неверный токен Telegram-бота")
         updates = self._call(token, "getUpdates", {"limit": "100", "timeout": "0"})
         if not updates.get("ok"):
-            raise TelegramDeliveryError(
-                str(updates.get("description", "Не удалось получить чаты Telegram"))
-            )
-        chats: dict[str, str] = {}
+            raise TelegramDeliveryError("Не удалось получить чаты Telegram")
+        chats: dict[str, dict[str, str]] = {}
         for update in updates.get("result", []):
-            message = update.get("message") or update.get("edited_message") or {}
+            message = next((
+                update[key] for key in (
+                    "message", "edited_message", "channel_post", "edited_channel_post", "my_chat_member"
+                ) if update.get(key)
+            ), {})
             chat = message.get("chat") or {}
-            if chat.get("type") != "private" or chat.get("id") is None:
+            chat_type = chat.get("type")
+            if chat_type not in ("private", "group", "supergroup", "channel") or type(chat.get("id")) is not int:
                 continue
-            label = chat.get("first_name") or chat.get("username") or "Личный чат"
-            chats[str(chat["id"])] = str(label)
-        return [
-            {"chat_id": chat_id, "label": label}
-            for chat_id, label in sorted(chats.items(), key=lambda item: item[1].casefold())
-        ]
+            name = " ".join(filter(None, (chat.get("first_name"), chat.get("last_name"))))
+            username = chat.get("username")
+            label = chat.get("title") or name or (f"@{username}" if username else "Имя недоступно")
+            chat_id = str(chat["id"])
+            chats[chat_id] = {"chat_id": chat_id, "label": label, "type": chat_type}
+        return sorted(chats.values(), key=lambda item: item["label"].casefold())
 
     def _credentials(self) -> tuple[str, str]:
         with self.database.connect() as connection:

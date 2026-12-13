@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
-  findTelegramChats, loadIntegrations, loadTelegramSettings, saveTelegramSettings,
+  findTelegramChats, loadIntegrations, loadTelegramSettings, lookupTelegramRecipient, saveTelegramSettings,
   submitIntegration, testTelegramSettings, type ExternalIntegration, type TelegramChat,
-  type TelegramSettings,
+  type TelegramRecipient, type TelegramSettings,
 } from '../data/movieApi'
 import './ConnectionSettings.css'
 
@@ -53,12 +53,22 @@ function SecretField({ label, configured, editing, value, onEdit, onChange }: {
   </label></div>
 }
 
+const telegramChatTypes: Record<TelegramChat['type'], string> = {
+  private: 'Личный чат', group: 'Группа', supergroup: 'Супергруппа', channel: 'Канал',
+}
+
 export function TelegramDialog({ onClose }: CloseProps) {
   const [saved, setSaved] = useState<TelegramSettings | null>(null)
   const [token, setToken] = useState('')
   const [editing, setEditing] = useState(false)
   const [chat, setChat] = useState('')
   const [chats, setChats] = useState<TelegramChat[]>([])
+  const [choosing, setChoosing] = useState(false)
+  const [confirmation, setConfirmation] = useState<'save' | 'close' | null>(null)
+  const [lookupAttempt, setLookupAttempt] = useState(0)
+  const [lookup, setLookup] = useState<{
+    chatId: string; botToken: string; attempt: number; recipient: TelegramRecipient | null
+  } | null>(null)
   const [busy, setBusy] = useState('load')
   const [message, setMessage] = useState('')
   useEffect(() => {
@@ -69,50 +79,120 @@ export function TelegramDialog({ onClose }: CloseProps) {
       .finally(() => { if (active) setBusy('') })
     return () => { active = false }
   }, [])
-  const dirty = !!token.trim() || chat.trim() !== (saved?.chatId ?? '')
-  const hasToken = !!token.trim() || !!saved?.configured
+  const chatId = chat.trim()
+  const botToken = token.trim()
+  const chatChanged = chatId !== (saved?.chatId ?? '')
+  const dirty = !!botToken || chatChanged
+  const hasToken = !!botToken || !!saved?.configured
+  const canLookup = !!saved && !!chatId && hasToken
+  const currentLookup = lookup?.chatId === chatId && lookup.botToken === botToken
+    && lookup.attempt === lookupAttempt ? lookup : null
+  const recipient = currentLookup?.recipient
+  const canSave = !!saved && dirty && !!chatId && hasToken && !busy
+
+  useEffect(() => {
+    if (!canLookup) return
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      lookupTelegramRecipient(chatId, botToken, controller.signal)
+        .then(recipient => {
+          if (!controller.signal.aborted) setLookup({ chatId, botToken, attempt: lookupAttempt, recipient })
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setLookup({ chatId, botToken, attempt: lookupAttempt, recipient: null })
+        })
+    }, 300)
+    return () => { window.clearTimeout(timer); controller.abort() }
+  }, [canLookup, chatId, botToken, lookupAttempt])
+
+  function requestClose() {
+    if (busy && busy !== 'load') return
+    if (dirty) setConfirmation('close')
+    else onClose()
+  }
+
   async function run(action: 'find' | 'test' | 'save') {
     setBusy(action)
     setMessage('')
     try {
       if (action === 'find') {
         setChats([])
-        const found = await findTelegramChats(token.trim() || undefined)
+        const found = await findTelegramChats(botToken || undefined)
         setChats(found)
-        setMessage(found.length ? 'Выберите личный чат.' : 'Чат не найден. Отправьте боту /start и повторите поиск.')
+        setMessage(found.length ? 'Выберите получателя.' : 'Чаты не найдены. Отправьте боту /start или укажите Chat ID вручную.')
       } else if (action === 'test') {
         await testTelegramSettings()
         setMessage('Тестовое сообщение отправлено в сохранённый чат.')
       } else {
-        const settings = await saveTelegramSettings({ botToken: token.trim() || undefined, chatId: chat.trim() })
+        const settings = await saveTelegramSettings({ botToken: botToken || undefined, chatId })
         setSaved(settings); setChat(settings.chatId ?? ''); setToken(''); setEditing(false); setChats([])
-        setMessage('Настройки сохранены. Подключение не проверено.')
+        setChoosing(false)
+        setLookupAttempt(value => value + 1)
+        setMessage('Настройки сохранены. Для проверки отправки используйте тест.')
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Не удалось выполнить запрос.')
     } finally { setBusy('') }
   }
   function changeChat(value: string) { setChat(value); setMessage('') }
-  return <SettingsDialog title="Telegram-бот" subtitle="Запросы на загрузку фильмов в Telegram" onClose={onClose}>
-    <fieldset disabled={!!busy || !saved}>
+  return <SettingsDialog title="Telegram-бот" subtitle="Запросы на загрузку фильмов в Telegram" onClose={requestClose}>
+    <fieldset disabled={!!busy || !saved || !!confirmation}>
       <p>{saved ? saved.configured ? 'Токен сохранён' : 'Не настроено' : busy ? 'Загрузка настроек…' : ''}</p>
       <SecretField label="Токен бота (Bot Token)" configured={!!saved?.configured} editing={editing}
         value={token} onEdit={() => setEditing(true)} onChange={value => { setToken(value); setChats([]); setMessage('') }} />
-      <div><label htmlFor="connection-chat">Идентификатор чата (Chat ID)</label>
-        <div className="connection-row"><input id="connection-chat" value={chat} inputMode="numeric"
-          onChange={event => changeChat(event.target.value)} />
-          <button disabled={!hasToken} onClick={() => run('find')}>{busy === 'find' ? 'Ищем…' : 'Найти чат'}</button>
+      <div className="connection-recipient">
+        <div className="connection-row">
+          <h3>Получатель сообщений</h3>
+          {!choosing && <button type="button" onClick={() => setChoosing(true)}>Изменить получателя</button>}
         </div>
-        {chats.map(item => <button className="connection-chat" key={item.chatId}
-          onClick={() => changeChat(item.chatId)}>{item.label} · {item.chatId}</button>)}
+        <p role="status">{recipient ? <>
+          <strong>{recipient.name || 'Имя недоступно'}</strong>
+          {recipient.username && <> · @{recipient.username}</>} · {telegramChatTypes[recipient.type]}
+        </> : canLookup ? currentLookup ? 'Не удалось определить получателя' : 'Проверяем получателя…'
+          : chatId ? 'Укажите токен, чтобы проверить получателя' : 'Получатель не выбран'}</p>
+        {canLookup && currentLookup && !recipient &&
+          <button type="button" onClick={() => setLookupAttempt(value => value + 1)}>Повторить проверку</button>}
+        {chatChanged && <p>Получатель в черновике. Смена вступит в силу после сохранения.</p>}
+        {choosing && <>
+          <div className="connection-row">
+            <button type="button" disabled={!hasToken} onClick={() => run('find')}>
+              {busy === 'find' ? 'Ищем…' : 'Найти чат'}
+            </button>
+            <button type="button" onClick={() => {
+              changeChat(saved?.chatId ?? ''); setChats([]); setChoosing(false)
+            }}>Отменить выбор</button>
+          </div>
+          {chats.map(item => <button type="button" className="connection-chat" key={item.chatId}
+            aria-pressed={chatId === item.chatId}
+            onClick={() => changeChat(item.chatId)}>{item.label} · {telegramChatTypes[item.type]}</button>)}
+        </>}
+        <details>
+          <summary>Техническая информация</summary>
+          <label htmlFor="connection-chat">Идентификатор чата (Chat ID)</label>
+          <input id="connection-chat" value={chat} maxLength={100}
+            onChange={event => changeChat(event.target.value)} />
+        </details>
       </div>
     </fieldset>
     <HelpLink href="https://core.telegram.org/bots/features#botfather-creating-and-managing-bots">Как создать Telegram-бота</HelpLink>
     <p role="status">{message || (dirty ? 'Для теста сохраните изменения.' : saved?.configured ? 'Подключение не проверено.' : '')}</p>
-    <footer><button disabled={!!busy || !saved?.configured || dirty} onClick={() => run('test')}>
+    {confirmation && <section aria-label="Подтверждение">
+      <p>{confirmation === 'save' ? 'Сохранить смену получателя сообщений?' : 'Закрыть настройки без сохранения?'}</p>
+      <div className="connection-row">
+        <button type="button" onClick={() => setConfirmation(null)}>Отмена</button>
+        <button type="button" disabled={confirmation === 'save' && !canSave} onClick={() => {
+          setConfirmation(null)
+          if (confirmation === 'save') void run('save')
+          else onClose()
+        }}>{confirmation === 'save' ? 'Подтвердить смену' : 'Закрыть без сохранения'}</button>
+      </div>
+    </section>}
+    <footer><button disabled={!!busy || !saved?.configured || dirty || !!confirmation} onClick={() => run('test')}>
       {busy === 'test' ? 'Отправляем…' : 'Отправить тест'}</button>
-      <button className="primary" disabled={!!busy || !saved || !dirty || !chat.trim() || !hasToken}
-        onClick={() => run('save')}>{busy === 'save' ? 'Сохраняем…' : 'Сохранить'}</button></footer>
+      <button className="primary" disabled={!canSave || !!confirmation}
+        onClick={() => { if (chatChanged) setConfirmation('save'); else void run('save') }}>
+        {busy === 'save' ? 'Сохраняем…' : 'Сохранить'}
+      </button></footer>
   </SettingsDialog>
 }
 

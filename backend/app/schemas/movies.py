@@ -126,6 +126,20 @@ class TelegramChatRead(BaseModel):
 
     chat_id: str = Field(serialization_alias="chatId")
     label: str
+    type: Literal["private", "group", "supergroup", "channel"]
+
+
+class TelegramRecipientRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    chat_id: str | None = Field(default=None, alias="chatId", min_length=1, max_length=100)
+
+
+class TelegramRecipientRead(BaseModel):
+    chat_id: str = Field(serialization_alias="chatId")
+    name: str | None
+    username: str | None
+    type: Literal["private", "group", "supergroup", "channel"]
 
 
 class TelegramTestRead(BaseModel):

@@ -47,6 +47,10 @@
 .connection-dialog footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; padding-top: 16px; border-top: 1px solid #393e49; }
 .connection-dialog [role=status]:empty { display: none; }
 .connection-chat { display: block; margin-top: 6px; max-width: 100%; overflow-wrap: anywhere; }
+.connection-chat[aria-pressed="true"] { border-color: #cda263; }
+.connection-recipient { min-width: 0; overflow-wrap: anywhere; }
+.connection-recipient summary { padding-block: 12px; cursor: pointer; }
+.connection-recipient input { margin-top: 6px; }
 @media (max-width: 440px) {
   .connection-dialog { padding: 18px; }
   .connection-dialog footer button { flex: 1 1 auto; }

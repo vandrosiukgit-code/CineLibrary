@@ -132,9 +132,29 @@ export interface TelegramSettings {
   updatedAt: string | null
 }
 
+type TelegramChatType = 'private' | 'group' | 'supergroup' | 'channel'
+
 export interface TelegramChat {
   chatId: string
   label: string
+  type: TelegramChatType
+}
+
+export interface TelegramRecipient {
+  chatId: string
+  name: string | null
+  username: string | null
+  type: TelegramChatType
+}
+
+export async function lookupTelegramRecipient(chatId: string, botToken: string, signal: AbortSignal): Promise<TelegramRecipient> {
+  const headers = new Headers({ 'Content-Type': 'application/json' })
+  if (botToken) headers.set('X-Telegram-Bot-Token', botToken)
+  const response = await fetch(`${API_URL}/telegram-settings/recipient`, {
+    method: 'POST', headers, signal, body: JSON.stringify({ chatId }),
+  })
+  if (!response.ok) throw new Error('Не удалось определить получателя')
+  return (await response.json()) as TelegramRecipient
 }
 
 export interface APICredentialsSettings {
@@ -182,7 +202,7 @@ export async function findTelegramChats(botToken?: string): Promise<TelegramChat
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(botToken ? { botToken } : {}),
   })
-  if (!response.ok) throw await readApiError(response, 'Не удалось найти личный чат')
+  if (!response.ok) throw await readApiError(response, 'Не удалось найти чат')
   return (await response.json()) as TelegramChat[]
 }
 

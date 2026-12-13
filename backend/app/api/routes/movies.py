@@ -2,7 +2,7 @@ import logging
 import sqlite3
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Path, Query, Request
 
 from app.clients.tmdb import TMDBAPIError, TMDBClient, TMDBConfigurationError
 from app.repositories.movies import (
@@ -27,6 +27,8 @@ from app.schemas.movies import (
     TelegramSettingsUpdate,
     TelegramChatDiscoveryRequest,
     TelegramChatRead,
+    TelegramRecipientRead,
+    TelegramRecipientRequest,
     TelegramTestRead,
     UserDataUpdate,
 )
@@ -305,11 +307,29 @@ def discover_telegram_chats(
     payload: TelegramChatDiscoveryRequest, request: Request
 ):
     try:
-        return request.app.state.telegram_delivery.find_private_chats(payload.bot_token)
+        return request.app.state.telegram_delivery.find_chats(payload.bot_token)
     except TelegramConfigurationError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    except TelegramDeliveryError as error:
-        raise HTTPException(status_code=502, detail=str(error)) from error
+    except TelegramDeliveryError:
+        raise HTTPException(status_code=502, detail="Не удалось получить чаты Telegram") from None
+
+
+@router.post(
+    "/telegram-settings/recipient",
+    response_model=TelegramRecipientRead,
+    response_model_by_alias=True,
+)
+def lookup_telegram_recipient(
+    payload: TelegramRecipientRequest,
+    request: Request,
+    draft_token: Annotated[str | None, Header(alias="X-Telegram-Bot-Token")] = None,
+):
+    try:
+        return request.app.state.telegram_delivery.lookup_recipient(payload.chat_id, draft_token)
+    except TelegramConfigurationError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+    except TelegramDeliveryError:
+        raise HTTPException(status_code=502, detail="Не удалось определить получателя") from None
 
 
 @router.post(
