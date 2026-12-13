@@ -1,5 +1,6 @@
 from hashlib import sha256
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
@@ -16,7 +17,8 @@ from app.clients.replicate import (
     ReplicateClient,
 )
 from app.clients.tmdb import TMDBAPIError, TMDBClient, TMDBConfigurationError
-from app.repositories.movies import tmdb_source_types
+from app.repositories.movies import LOCAL_LIBRARY_OWNER_ID, tmdb_source_types
+from app.repositories.recommendation_presets import DuplicatePresetNameError, RecommendationPresetRepository
 from app.repositories.recommendation_sessions import (
     RecommendationSessionNotFoundError,
 )
@@ -26,12 +28,23 @@ from app.schemas.recommendations import (
     PromoteRecommendationsRequest,
     PromoteRecommendationsResponse,
     RecommendationProfileAvailability,
+    ConfiguratorRecommendationRequest,
+    NormalizedConfiguratorRequest,
     RecommendationPayload,
+    RecommendationConstraints,
+    RecommendationPresetCreate,
+    RecommendationPresetRead,
+    RecommendationPresetUpdate,
+    ScopedPresetCreate,
+    ScopedPresetRead,
+    ScopedPresetUpdate,
     StructuredRecommendationRequest,
+    UnverifiedTextExclusions,
     RecommendationResponse,
     RecommendationJobRead,
 )
 from app.services.movie_dna import MovieDNAService
+from app.schemas.recommendation_tags import BUILTIN_PRESET_RECIPES, GROUPS, TAGS
 from app.services.recommendation_jobs import RecommendationJobConflictError, RecommendationJobNotFoundError
 from app.services.recommendation_promotion import (
     RecommendationPromotionError,
@@ -67,6 +80,83 @@ def constraint_options(request: Request):
         raise HTTPException(502, "Не удалось загрузить справочники TMDB") from error
 
 
+@router.get("/constraint-tags")
+def constraint_tags():
+    return {
+        "groups": GROUPS,
+        "tags": [tag.public() for tag in TAGS],
+        "builtinPresets": [
+            {"id": preset_id, "name": name, "origin": "builtin", "version": 1,
+             "constraints": RecommendationConstraints(tag_ids=list(tags), note=note).model_dump(by_alias=True)}
+            for preset_id, name, tags, note in BUILTIN_PRESET_RECIPES
+        ],
+    }
+
+
+def _personal_presets(request: Request) -> RecommendationPresetRepository:
+    return RecommendationPresetRepository(request.app.state.movie_repository.database, LOCAL_LIBRARY_OWNER_ID)
+
+
+@router.get("/presets", response_model=list[RecommendationPresetRead])
+def list_presets(request: Request):
+    return _personal_presets(request).list()
+
+
+@router.post("/presets", response_model=RecommendationPresetRead, status_code=201)
+def create_preset(payload: RecommendationPresetCreate, request: Request):
+    try:
+        return _personal_presets(request).create(payload)
+    except DuplicatePresetNameError:
+        raise HTTPException(409, "Пресет с таким названием уже существует") from None
+
+
+@router.patch("/presets/{preset_id}", response_model=RecommendationPresetRead)
+def update_preset(preset_id: UUID, payload: RecommendationPresetUpdate, request: Request):
+    try:
+        preset = _personal_presets(request).update(preset_id, payload)
+    except DuplicatePresetNameError:
+        raise HTTPException(409, "Пресет с таким названием уже существует") from None
+    if preset is None:
+        raise HTTPException(404, "Пресет не найден")
+    return preset
+
+
+@router.delete("/presets/{preset_id}", status_code=204)
+def delete_preset(preset_id: UUID, request: Request) -> None:
+    if not _personal_presets(request).delete(preset_id):
+        raise HTTPException(404, "Пресет не найден")
+
+
+@router.get("/configurator-presets", response_model=list[RecommendationPresetRead | ScopedPresetRead])
+def list_configurator_presets(request: Request):
+    return _personal_presets(request).list(scoped=True)
+
+
+@router.post("/configurator-presets", response_model=ScopedPresetRead, status_code=201)
+def create_configurator_preset(payload: ScopedPresetCreate, request: Request):
+    try:
+        return _personal_presets(request).create(payload)
+    except DuplicatePresetNameError:
+        raise HTTPException(409, "Пресет с таким названием уже существует") from None
+
+
+@router.patch("/configurator-presets/{preset_id}", response_model=ScopedPresetRead)
+def update_configurator_preset(preset_id: UUID, payload: ScopedPresetUpdate, request: Request):
+    try:
+        preset = _personal_presets(request).update(preset_id, payload)
+    except DuplicatePresetNameError:
+        raise HTTPException(409, "Пресет с таким названием уже существует") from None
+    if preset is None:
+        raise HTTPException(404, "Пресет не найден")
+    return preset
+
+
+@router.delete("/configurator-presets/{preset_id}", status_code=204)
+def delete_configurator_preset(preset_id: UUID, request: Request) -> None:
+    if not _personal_presets(request).delete(preset_id, scoped=True):
+        raise HTTPException(404, "Пресет не найден")
+
+
 def validate_request(
     payload: RecommendationPayload, request: Request,
 ) -> tuple[dict[int, str], list[dict[str, str | int]], set[str]]:
@@ -75,6 +165,9 @@ def validate_request(
 
     constraints = payload.constraints
     possible_types = {constraints.category} if constraints.category in ("movie", "tv") else {"movie", "tv"}
+    categories = set(payload.categories or []) if isinstance(payload, NormalizedConfiguratorRequest) else set()
+    if categories and "doc" not in categories:
+        possible_types &= categories
 
     movies = request.app.state.movie_repository
     reference_works: list[dict[str, str | int]] = []
@@ -104,12 +197,16 @@ def validate_request(
         if selected_ids - genre_names.keys():
             raise HTTPException(422, "В запросе есть жанр, отсутствующий в справочнике TMDB")
         available = {"movie": movie_genres, "tv": tv_genres}
+        if categories and any(not any(genre_id in available[kind] for kind in possible_types) for genre_id in selected_ids):
+            raise HTTPException(422, "Выбранный жанр недоступен для указанных категорий")
         possible_types = {
             media_type for media_type in possible_types
             if set(genres.required).issubset(available[media_type])
         }
         if (constraints.category == "doc" and 99 in genres.excluded
+                or categories == {"doc"} and 99 in genres.excluded
                 or constraints.category == "movie" and 99 in genres.required
+                or categories == {"movie"} and 99 in genres.required
                 or not possible_types):
             raise HTTPException(422, "Обязательные жанры несовместимы с выбранной категорией")
 
@@ -130,8 +227,12 @@ def validate_request(
             if not possible_types:
                 raise HTTPException(422, "Возрастной рейтинг несовместим с выбранной категорией или жанрами")
 
-    explicit_constraints = constraints.model_dump(exclude={"allow_previously_watched"}, exclude_none=True)
-    if not (payload.wish or payload.references or selected_ids or explicit_constraints):
+    explicit_constraints = constraints.model_dump(exclude={"allow_previously_watched"}, exclude_defaults=True)
+    configurator_criteria = isinstance(payload, NormalizedConfiguratorRequest) and (
+        payload.mood_signals or payload.search_scope == "library" or payload.availability is not None
+        or payload.categories or payload.subgenres
+    )
+    if not (payload.wish or payload.references or selected_ids or explicit_constraints or configurator_criteria):
         if payload.use_personal_preferences or payload.use_library_dna_profile:
             availability = profile_availability(request)
             if (payload.use_personal_preferences and availability.personal_preferences
@@ -177,6 +278,21 @@ def build_recommender(
     )
 
 
+def normalize_configurator_payload(payload: RecommendationPayload) -> RecommendationPayload:
+    if isinstance(payload, ConfiguratorRecommendationRequest):
+        try:
+            return payload.normalize()
+        except UnverifiedTextExclusions as error:
+            raise HTTPException(status_code=422, detail={
+                "code": "unverified_text_exclusions",
+                "message": str(error),
+                "exclusions": [item.model_dump() for item in error.exclusions],
+            }) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+    return payload
+
+
 @router.post(
     "/recommend",
     response_model=RecommendationResponse,
@@ -184,6 +300,7 @@ def build_recommender(
 )
 def recommend_movies(payload: RecommendationPayload, request: Request):
     try:
+        payload = normalize_configurator_payload(payload)
         genre_names, reference_works, possible_types = validate_request(payload, request)
         return build_recommender(request).recommend(
             payload, genre_names=genre_names, reference_works=reference_works, allowed_media_types=possible_types,
@@ -208,6 +325,7 @@ def start_recommendation_job(
     jobs = request.app.state.recommendation_jobs
     fingerprint = sha256(payload.model_dump_json().encode()).hexdigest()
     try:
+        payload = normalize_configurator_payload(payload)
         if request_key is not None:
             existing = jobs.find_by_request_key(request_key, fingerprint)
             if existing is not None:

@@ -65,16 +65,17 @@ class FilmographyService:
         return self._load((media_type, tmdb_id), fetch)
 
     def get_genres(
-        self, media_type: FilmographyMediaType, tmdb: TMDBClient | None = None,
+        self, media_type: FilmographyMediaType, tmdb: TMDBClient | None = None, *, language: str = "ru-RU",
     ) -> list[dict[str, Any]]:
         def fetch() -> list[dict[str, Any]]:
             client = tmdb if tmdb is not None else TMDBClient.from_environment()
-            genres = client.get_genres(media_type).get("genres")
+            response = client.get_genres(media_type) if language == "ru-RU" else client.get_genres(media_type, language=language)
+            genres = response.get("genres")
             if not isinstance(genres, list) or not genres:
                 raise TMDBAPIError("TMDB returned an incomplete genre dictionary")
             return genres
 
-        return self._load((f"genres-{media_type}", 0), fetch)
+        return self._load((f"genres-{media_type}-{language}", 0), fetch)
 
     def get_constraint_options(self) -> dict[str, Any]:
         def fetch() -> dict[str, Any]:

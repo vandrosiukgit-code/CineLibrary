@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from app.database import MovieDatabase
 from app.schemas.movie_research import MovieGenreDraft
@@ -30,6 +31,32 @@ def tmdb_source_types(movie: dict[str, Any]) -> set[str]:
             entry["source_url"], flags=re.IGNORECASE,
         )) and int(match[2]) == movie.get("tmdb_id")
     }
+
+
+def confirmed_tmdb_identity(movie: dict[str, Any]) -> tuple[str, int] | None:
+    tmdb_id = movie.get("tmdb_id")
+    types = tmdb_source_types(movie)
+    if isinstance(tmdb_id, int) and tmdb_id > 0 and len(types) == 1:
+        return next(iter(types)), tmdb_id
+    return None
+
+
+WatchSource = Literal["baseline", "import", "manual"]
+
+
+def record_preset_builder_watch(
+    connection: sqlite3.Connection, owner_id: int, identity: tuple[str, int], source: WatchSource,
+) -> None:
+    connection.execute(
+        """INSERT INTO preset_builder_watches (owner_id, media_type, tmdb_id, source) VALUES (?, ?, ?, ?)
+           ON CONFLICT(owner_id, media_type, tmdb_id) DO NOTHING""",
+        (owner_id, *identity, source),
+    )
+
+
+def _record_local_watch(connection: sqlite3.Connection, movie: dict[str, Any] | None, source: WatchSource) -> None:
+    if movie and movie["in_library"] and (identity := confirmed_tmdb_identity(movie)):
+        record_preset_builder_watch(connection, LOCAL_LIBRARY_OWNER_ID, identity, source)
 
 MOVIE_AVAILABILITY_SQL = """(
     SELECT CASE
@@ -462,7 +489,10 @@ class MovieRepository:
                          payload.comment, payload.comment, int(payload.in_wishlist), duplicate["id"]),
                     )
                     if attached.rowcount:
-                        return self._get_movie(connection, duplicate["id"])
+                        stored = self._get_movie(connection, duplicate["id"])
+                        if payload.watched:
+                            _record_local_watch(connection, stored, "import")
+                        return stored
                 raise MovieAlreadyExistsError("Movie already exists")
 
             movie_id = connection.execute(
@@ -576,10 +606,13 @@ class MovieRepository:
                 """,
                 (movie_id, payload.availability, movie_id),
             )
-            return self._get_movie(connection, movie_id)
+            stored = self._get_movie(connection, movie_id)
+            if payload.watched and personal_library:
+                _record_local_watch(connection, stored, "import")
+            return stored
 
     def update_user_data(
-        self, movie_id: int, changes: dict[str, Any]
+        self, movie_id: int, changes: dict[str, Any], *, watch_source: WatchSource = "baseline",
     ) -> dict[str, Any] | None:
         column_map = {
             "watched": "watched",
@@ -614,10 +647,10 @@ class MovieRepository:
                     """,
                     (movie_id,),
                 )
-            exists = connection.execute(
-                "SELECT 1 FROM movie_user_data WHERE movie_id = ?", (movie_id,)
+            prior = connection.execute(
+                "SELECT watched, library_owner_id FROM movie_user_data WHERE movie_id = ?", (movie_id,)
             ).fetchone()
-            if exists is None:
+            if prior is None:
                 return None
 
             if assignments:
@@ -668,7 +701,43 @@ class MovieRepository:
                     """,
                     (movie_id,),
                 )
-            return self._get_movie(connection, movie_id)
+            stored = self._get_movie(connection, movie_id)
+            if changes.get("watched") is True:
+                previously_watched = prior["watched"] and prior["library_owner_id"] == LOCAL_LIBRARY_OWNER_ID
+                _record_local_watch(connection, stored, "baseline" if previously_watched else watch_source)
+            elif changes.get("watched") is False and prior["watched"] and prior["library_owner_id"] == LOCAL_LIBRARY_OWNER_ID:
+                _record_local_watch(connection, stored, "baseline")
+            return stored
+
+    @staticmethod
+    def preset_builder_library(connection: sqlite3.Connection, owner_id: int) -> list[dict[str, Any]]:
+        rows = connection.execute(
+            """SELECT m.tmdb_id, m.title, m.original_title, m.release_year, m.overview,
+                      m.original_language, ud.personal_rating,
+                      (SELECT json_group_array(source_url) FROM movie_sources WHERE movie_id = m.id) AS source_urls,
+                      (SELECT json_group_array(canonical_name) FROM movie_credits
+                       WHERE movie_id = m.id AND credit_type = 'director') AS directors,
+                      (SELECT json_group_array(json_object('id', tmdb_id, 'name', canonical_name))
+                       FROM movie_genres JOIN genres ON genre_id = genres.id WHERE movie_id = m.id) AS genres
+               FROM movie_user_data ud JOIN movies m ON m.id = ud.movie_id
+               WHERE ud.library_owner_id = ? AND ud.watched = 1 AND m.tmdb_id > 0
+               ORDER BY m.tmdb_id""", (owner_id,),
+        )
+        works = []
+        for row in rows:
+            identity = confirmed_tmdb_identity({
+                "tmdb_id": row["tmdb_id"], "sources": [{"source_url": url} for url in json.loads(row["source_urls"])],
+            })
+            if identity:
+                media_type, tmdb_id = identity
+                works.append({
+                    "mediaType": media_type, "tmdbId": tmdb_id, "title": row["title"],
+                    "originalTitle": row["original_title"], "year": row["release_year"],
+                    "overview": row["overview"], "originalLanguage": row["original_language"],
+                    "personalRating": row["personal_rating"], "genres": json.loads(row["genres"]),
+                    "directors": json.loads(row["directors"]),
+                })
+        return works
 
     def _get_movie(
         self, connection: sqlite3.Connection, movie_id: int, *, include_reserved: bool = False

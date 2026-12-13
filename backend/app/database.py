@@ -44,7 +44,7 @@ class MovieDatabase:
                 version = int(migration_path.name.split("_", 1)[0])
                 if self._migration_applied(connection, version):
                     continue
-                if upgrading and version in (16, 19):
+                if upgrading and version in (16, 19, 20, 21, 23, 24, 25):
                     with NamedTemporaryFile(dir=self.path.parent, prefix=f"{self.path.name}.pre-{version:03d}-",
                                             suffix=".bak", delete=False) as backup:
                         backup_path = backup.name
@@ -54,6 +54,10 @@ class MovieDatabase:
                     connection.create_function("SCANNED_CL", 2, lambda path, kind:
                                                copy_cl_id(PureWindowsPath(path).name, kind) if path else None)
                 connection.executescript(migration_path.read_text(encoding="utf-8"))
+            if self._migration_applied(connection, 23):
+                from app.repositories.recommendation_presets import migrate_legacy_presets
+
+                migrate_legacy_presets(connection)
 
     def seed(self, seed_path: Path | str) -> None:
         with self.connect() as connection:

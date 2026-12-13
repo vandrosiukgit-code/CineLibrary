@@ -74,7 +74,7 @@ class LibraryImportService:
                 status = "imported"
             elif result.status == "already_exists" and result.existing_movie_id:
                 if mark_existing_watched:
-                    movie = self.movies.update_user_data(result.existing_movie_id, {"watched": True})
+                    movie = self.movies.update_user_data(result.existing_movie_id, {"watched": True}, watch_source="import")
                 else:
                     movie = self.movies.get_movie(result.existing_movie_id)
                 status = "updated"
@@ -138,7 +138,7 @@ class LibraryImportService:
                 )
                 status = "imported"
             else:
-                movie = self.movies.update_user_data(existing["id"], {"watched": True})
+                movie = self.movies.update_user_data(existing["id"], {"watched": True}, watch_source="import")
                 status = "updated"
             if cancelled():
                 raise OperationCancelled()

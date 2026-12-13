@@ -123,8 +123,8 @@ class TMDBClient:
             f"/person/{person_id}/combined_credits", {"language": "ru-RU"}
         )
 
-    def get_genres(self, media_type: str) -> dict[str, Any]:
-        return self._get(f"/genre/{media_type}/list", {"language": "ru-RU"})
+    def get_genres(self, media_type: str, *, language: str = "ru-RU") -> dict[str, Any]:
+        return self._get(f"/genre/{media_type}/list", {"language": language})
 
     def get_countries(self) -> list[dict[str, Any]]:
         return self._get("/configuration/countries", {"language": "ru-RU"})

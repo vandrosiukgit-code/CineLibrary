@@ -29,7 +29,7 @@ export interface LibraryOptions {
   personalLibrary?: boolean
 }
 
-export type TmdbGenreDictionary = Record<'movie' | 'tv', { id: number; name: string }[]>
+export type TmdbGenreDictionary = Record<'movie' | 'tv', { id: number; name: string; canonicalName?: string }[]>
 
 export interface MovieView {
   mediaType: 'movie' | 'tv' | null

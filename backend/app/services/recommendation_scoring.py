@@ -3,6 +3,7 @@ from collections import defaultdict
 from math import fsum
 
 from app.schemas.recommendations import (
+    NormalizedConfiguratorRequest,
     RecommendationBreakdown, RecommendationMatch, ReferenceMovie, StructuredRecommendationRequest, SuggestedMovie,
 )
 from app.services.movie_dna import MovieDNAService
@@ -53,6 +54,15 @@ def strict_rejection(
     genres: set[int] | None, metadata: dict,
 ) -> str | None:
     filters = request.constraints
+    categories = request.categories if isinstance(request, NormalizedConfiguratorRequest) else None
+    if categories and not (media_type == "tv" and "tv" in categories):
+        if genres is None:
+            return "TMDB не подтвердил жанры для проверки категории"
+        if (99 in genres and "doc" not in categories
+                or 99 not in genres and (media_type != "movie" or "movie" not in categories)):
+            return "Не подошла категория"
+    if "exclude.war" in filters.tag_ids and genres and 10752 in genres:
+        return "Военный жанр совпадает с исключённой темой"
     if filters.category in ("movie", "tv") and media_type != filters.category:
         return "Не подошла категория"
     if filters.category in ("movie", "doc") or request.genres.required or request.genres.excluded:
