@@ -146,7 +146,17 @@ def list_genres(request: Request, watched: bool | None = None,
 def list_tmdb_genres(request: Request):
     filmography = request.app.state.filmography
     try:
-        return {"movie": filmography.get_genres("movie"), "tv": filmography.get_genres("tv")}
+        dictionaries = {}
+        for media_type in ("movie", "tv"):
+            localized = filmography.get_genres(media_type)
+            try:
+                canonical = {item["id"]: item["name"] for item in filmography.get_genres(media_type, language="en-US")}
+            except TMDBAPIError:
+                canonical = {}
+            dictionaries[media_type] = [
+                {**item, "canonicalName": canonical.get(item["id"], item["name"])} for item in localized
+            ]
+        return dictionaries
     except TMDBConfigurationError as error:
         raise HTTPException(status_code=503, detail="Для справочника жанров нужен доступ к TMDB") from error
     except TMDBAPIError as error:
@@ -300,12 +310,13 @@ def get_movie(movie_id: int, request: Request):
     response_model_by_alias=True,
 )
 def update_user_data(movie_id: int, payload: UserDataUpdate, request: Request):
+    changes = payload.model_dump(exclude_unset=True)
     try:
-        movie = get_repository(request).update_user_data(
-            movie_id, payload.model_dump(exclude_unset=True)
-        )
+        movie = get_repository(request).update_user_data(movie_id, changes, watch_source="manual")
     except UnknownTasteTagError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     if movie is None:
         raise HTTPException(status_code=404, detail="Movie not found")
+    if changes.get("watched") is True:
+        request.app.state.preset_builder_jobs.wake()
     return movie

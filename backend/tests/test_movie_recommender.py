@@ -2,18 +2,120 @@ import time
 from unittest.mock import Mock, call
 
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from app.agents.movie_recommender import (
     MovieRecommender,
     MovieRecommenderOutputError,
 )
+from app.api.routes.movie_recommender import normalize_configurator_payload
 from app.repositories.recommendation_sessions import RecommendationSessionStore
 from app.schemas.movie_research import MovieIdentification, MovieLibrarianResult
-from app.schemas.recommendations import GeminiRecommendationOutput, RecommendationRequest, SuggestedMovie
-from app.services.recommendation_scoring import score_recommendation
+from app.schemas.recommendations import (
+    ConfiguratorRecommendationRequest,
+    ConfiguratorRecommendationRequestV3,
+    GeminiRecommendationOutput,
+    RecommendationPayload,
+    RecommendationRequest,
+    StructuredRecommendationRequest,
+    SuggestedMovie,
+)
+from app.services.recommendation_scoring import score_recommendation, strict_rejection
 from app.services.taste_profile import TasteProfileBuilder
 from app.services.recommendation_jobs import RecommendationJobManager
+
+
+def test_configurator_contract_keeps_existing_request_formats():
+    adapter = TypeAdapter(RecommendationPayload)
+    assert isinstance(adapter.validate_python({
+        "answers": [{"cardId": "wish", "title": "Wish", "values": ["Quiet evening"]}],
+    }), RecommendationRequest)
+    assert type(adapter.validate_python({"wish": "Quiet evening"})) is StructuredRecommendationRequest
+    assert type(adapter.validate_python({"schemaVersion": 2})) is ConfiguratorRecommendationRequest
+    assert type(adapter.validate_python({"schemaVersion": 3})) is ConfiguratorRecommendationRequestV3
+    with pytest.raises(ValidationError):
+        adapter.validate_python({"schemaVersion": 4})
+
+
+def test_configurator_normalizes_independent_scales_and_keeps_original_wish():
+    payload = ConfiguratorRecommendationRequest.model_validate({
+        "schemaVersion": 2,
+        "emotional": {"wish": "  Quiet evening  ", "intellectualLoad": 3, "tagIds": ["mood.cozy"]},
+        "technical": {"usePersonalPreferences": False, "genres": {"preferred": [18]}},
+    })
+    normalized = payload.normalize()
+    assert normalized.wish == "Quiet evening"
+    assert normalized.mood_signals == {"intellectualLoad": 3}
+    assert normalized.constraints.tag_ids == ["mood.cozy"]
+    assert normalized.genres.preferred == [18]
+    assert normalized.use_personal_preferences is False
+    assert normalized.original_request["emotional"]["wish"] == "  Quiet evening  "
+    assert "original_request" not in normalized.model_dump()
+
+
+@pytest.mark.parametrize(("version", "key", "value"), [
+    (2, "emotionalLoad", 0), (2, "optimism", 5),
+    (3, "emotionalLoad", -1), (3, "intellectualLoad", 11),
+    (3, "humorAmount", 5.5), (3, "optimism", True),
+])
+def test_configurator_rejects_scales_outside_its_version(version, key, value):
+    with pytest.raises(ValidationError):
+        TypeAdapter(RecommendationPayload).validate_python({
+            "schemaVersion": version, "emotional": {key: value},
+        })
+
+
+def test_configurator_v3_neutral_defaults_and_watch_policy():
+    adapter = TypeAdapter(RecommendationPayload)
+    technical = {"constraints": {"allowPreviouslyWatched": True}}
+    legacy = normalize_configurator_payload(adapter.validate_python({"schemaVersion": 2, "technical": technical}))
+    current = normalize_configurator_payload(adapter.validate_python({"schemaVersion": 3, "technical": technical}))
+    assert legacy.constraints.allow_previously_watched is True
+    assert legacy.use_personal_preferences is True
+    assert legacy.use_library_dna_profile is True
+    assert current.constraints.allow_previously_watched is False
+    assert current.use_personal_preferences is False
+    assert current.use_library_dna_profile is False
+    assert current.mood_signals == {}
+    assert current.original_request["technical"]["constraints"]["allowPreviouslyWatched"] is True
+
+
+def test_configurator_categories_are_a_union_and_subgenres_remain_soft():
+    request = ConfiguratorRecommendationRequestV3.model_validate({
+        "schemaVersion": 3, "technical": {
+            "categories": ["movie", "doc"], "subgenres": ["  Сатирическая комедия  "],
+        },
+    }).normalize()
+    assert request.categories == ["movie", "doc"]
+    assert request.subgenres == ["Сатирическая комедия"]
+    assert strict_rejection(request, "movie", 2020, {18}, {}) is None
+    assert strict_rejection(request, "tv", 2020, {99}, {}) is None
+    assert strict_rejection(request, "tv", 2020, {18}, {}) is not None
+    assert strict_rejection(request, "movie", 2020, None, {}) is not None
+
+
+def test_configurator_requires_explicit_acknowledgement_for_unverified_tags():
+    technical = {"constraints": {"tagIds": ["exclude.tragic"]}}
+    payload = ConfiguratorRecommendationRequest.model_validate({
+        "schemaVersion": 2, "technical": technical,
+    })
+    with pytest.raises(ValueError, match="Подтвердите"):
+        payload.normalize()
+    technical["acknowledgedUnverifiedTags"] = ["exclude.tragic"]
+    normalized = ConfiguratorRecommendationRequest.model_validate({
+        "schemaVersion": 2, "technical": technical,
+    }).normalize()
+    assert normalized.constraints.tag_ids == []
+    assert normalized.original_request["technical"]["constraints"]["tagIds"] == ["exclude.tragic"]
+
+
+@pytest.mark.parametrize("text", ["Не хотелось бы кино без надежды.", "Хочу фильм «Без лица»."])
+def test_configurator_keeps_hedged_text_and_quoted_titles(text):
+    normalized = ConfiguratorRecommendationRequest.model_validate({
+        "schemaVersion": 2, "emotional": {"wish": text},
+    }).normalize()
+    assert normalized.wish == text
+    assert normalized.genres.excluded == []
 
 
 class FakeMovieRepository:
@@ -336,6 +438,48 @@ def test_recommender_reranks_with_average_reference_dna_and_explains_real_matche
         "seek": [{"feature": "dry humor", "weight": 0.8}], "avoid": [],
     }
     dna.estimate.assert_not_called()
+
+
+def test_configurator_v3_sends_active_scales_and_saves_both_request_snapshots():
+    brain = Mock()
+    brain.generate_json.return_value = {"movies": [], "featureLabels": {}}
+    sessions = RecommendationSessionStore()
+    recommender = MovieRecommender(
+        brain=brain, tmdb=FakeTMDB(), librarian=FakeLibrarian({}),
+        profile_builder=FakeProfileBuilder(), people_repository=FakePeopleRepository(), sessions=sessions,
+    )
+    original = {
+        "schemaVersion": 3,
+        "emotional": {
+            "wish": "  Тихий вечер  ", "emotionalLoad": 0, "intellectualLoad": None,
+            "humorAmount": 5, "optimism": 10,
+            "selections": {"atmosphere": ["Тёплая"], "unwanted": ["Тревога"]},
+        },
+        "technical": {"genres": {"preferred": [18]}},
+        "limit": 3,
+    }
+    request = normalize_configurator_payload(TypeAdapter(RecommendationPayload).validate_python(original))
+
+    response = recommender.recommend(request, allowed_media_types={"movie"})
+
+    prompt = brain.generate_json.call_args.args[1]
+    normalized = prompt["currentRequest"]
+    assert normalized["wish"] == "Тихий вечер"
+    assert normalized["moodSignals"] == {
+        "emotionalLoad": 0, "humorAmount": 5, "optimism": 10, "scaleRange": [0, 10],
+        "selections": {"atmosphere": ["Тёплая"], "unwanted": ["Тревога"]},
+    }
+    assert normalized["genres"]["excluded"] == []
+    assert normalized["genres"]["preferred"] == [18]
+    assert normalized["limit"] == 3
+    assert {item["cardId"]: item["value"] for item in prompt["wishCriteria"].values()} == {
+        "wish": "Тихий вечер", "genres": "Желательно: 18", "emotionalLoad": "0", "humorAmount": "5", "optimism": "10",
+        "atmosphere": "Тёплая", "unwanted": "Тревога",
+    }
+    snapshots = sessions.get(response.session_id)["request_snapshots"]
+    assert snapshots["original"]["emotional"]["wish"] == "  Тихий вечер  "
+    assert snapshots["original"]["emotional"]["intellectualLoad"] is None
+    assert snapshots["normalized"] == request.model_dump(by_alias=True)
 
 
 def test_avoid_reference_lowers_score_without_a_wish_score():

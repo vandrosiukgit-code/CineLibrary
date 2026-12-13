@@ -114,8 +114,12 @@ def test_reference_views_do_not_write_to_sqlite(tmp_path, monkeypatch):
 
     def transport(url, _headers, _timeout):
         parts = urlsplit(url)
-        calls[parts.path] += 1
         _, _, media_type, tmdb_id, *extra = parts.path.split("/")
+        canonical = media_type == "genre" and parse_qs(parts.query) == {"language": ["en-US"]}
+        calls[parts.path + ("?language=en-US" if canonical else "")] += 1
+        if canonical:
+            specific = {"id": 878, "name": "Science Fiction"} if tmdb_id == "movie" else {"id": 10765, "name": "Sci-Fi & Fantasy"}
+            return {"genres": [{"id": 18, "name": "Drama"}, {"id": 99, "name": "Documentary"}, specific]}
         expected_query = {"language": ["ru-RU"]}
         if media_type == "movie":
             expected_query["append_to_response"] = ["translations"]
@@ -162,6 +166,8 @@ def test_reference_views_do_not_write_to_sqlite(tmp_path, monkeypatch):
         assert dictionary.status_code == 200
         assert [genre["id"] for genre in dictionary.json()["movie"]] == [18, 99, 878]
         assert [genre["id"] for genre in dictionary.json()["tv"]] == [18, 99, 10765]
+        assert dictionary.json()["movie"][2]["canonicalName"] == "Science Fiction"
+        assert dictionary.json()["tv"][2]["canonicalName"] == "Sci-Fi & Fantasy"
         keys = set()
         for person_id in range(1, 21):
             response = client.get(f"/api/people/{person_id}")
@@ -197,7 +203,7 @@ def test_reference_views_do_not_write_to_sqlite(tmp_path, monkeypatch):
 
         assert len(keys) == 100
         assert client.get("/api/movies/tmdb-genres").json() == dictionary.json()
-        assert len(calls) == 122 and set(calls.values()) == {1}
+        assert len(calls) == 124 and set(calls.values()) == {1}
         assert statements and all(sql.lstrip().startswith("SELECT") for sql in statements)
         assert snapshot(database) == before
 

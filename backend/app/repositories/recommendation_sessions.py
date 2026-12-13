@@ -25,6 +25,7 @@ class RecommendationSessionStore:
         profile: dict[str, Any],
         prompt: str,
         recommendations: list[dict[str, Any]],
+        request_snapshots: dict[str, Any] | None = None,
     ) -> str:
         with self._lock:
             self._discard_expired()
@@ -37,6 +38,8 @@ class RecommendationSessionStore:
                     item["id"]: item for item in recommendations
                 },
             }
+            if request_snapshots is not None:
+                self._sessions[session_id]["request_snapshots"] = request_snapshots
             return session_id
 
     def get(self, session_id: str) -> dict[str, Any]:

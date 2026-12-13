@@ -512,7 +512,9 @@ def test_download_attempt_migration_preserves_requests_on_sqlite_copy(tmp_path, 
     assert migrated[329865].local_movie_id == 2 and len(migrated[329865].token) == 32
     with closing(source.connect()) as before, closing(upgraded.connect()) as after:
         assert before.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 17
-        assert after.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 19
+        assert after.execute(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version IN (18, 19)"
+        ).fetchone()[0] == 2
         assert before.execute("SELECT * FROM movie_genres ORDER BY movie_id, genre_id").fetchall() == (
             after.execute("SELECT * FROM movie_genres ORDER BY movie_id, genre_id").fetchall()
         )

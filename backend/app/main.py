@@ -4,6 +4,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.agents.preset_builder import PresetBuilder
 from app.api.routes.movie_librarian import router as movie_librarian_router
 from app.api.routes.movie_recommender import router as movie_recommender_router
 from app.api.routes.movies import router as movies_router
@@ -18,6 +19,7 @@ from app.services.telegram_delivery import TelegramDeliveryService
 from app.services.api_credentials import APICredentialsService
 from app.services.filmography import FilmographyService
 from app.services.movie_download import MovieDownloadService
+from app.services.preset_builder_jobs import PresetBuilderJobs
 
 
 def create_app(
@@ -55,9 +57,14 @@ def create_app(
         )
         application.state.api_credentials = APICredentialsService(database)
         application.state.api_credentials.apply_saved_credentials()
+        application.state.preset_builder_jobs = preset_builder = PresetBuilderJobs(database)
+        preset_builder.schedule()
+        generator = PresetBuilder(database)
+        preset_builder.start(generator, ready=generator.ready)
         try:
             yield
         finally:
+            preset_builder.stop()
             application.state.media_sync_jobs.cancel_active()
 
     application = FastAPI(
