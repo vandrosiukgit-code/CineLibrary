@@ -9,12 +9,10 @@ from app.agents.movie_recommender import (
     MovieRecommender,
     MovieRecommenderOutputError,
 )
-from app.clients.replicate import (
-    MINI_MODEL,
-    NANO_MODEL,
-    ReplicateAPIError,
-    ReplicateConfigurationError,
-    ReplicateClient,
+from app.clients.gemini import (
+    GeminiAPIError,
+    GeminiConfigurationError,
+    GeminiClient,
 )
 from app.clients.tmdb import TMDBAPIError, TMDBClient, TMDBConfigurationError
 from app.repositories.movies import LOCAL_LIBRARY_OWNER_ID, tmdb_source_types
@@ -257,12 +255,12 @@ def build_recommender(
     *,
     cancelled=None,
 ) -> MovieRecommender:
-    brain = ReplicateClient.from_environment(model=MINI_MODEL)
+    brain = GeminiClient.from_environment()
     tmdb = TMDBClient.from_environment()
     movies = request.app.state.movie_repository
     movie_dna = MovieDNAService.from_database(movies.database)
     librarian = MovieLibrarian(
-        brain=ReplicateClient.from_environment(model=NANO_MODEL),
+        brain=GeminiClient.from_environment(),
         tmdb=tmdb,
         repository=movies,
         mode="recommendation",
@@ -307,9 +305,9 @@ def recommend_movies(payload: RecommendationPayload, request: Request):
         return build_recommender(request).recommend(
             payload, genre_names=genre_names, reference_works=reference_works, allowed_media_types=possible_types,
         )
-    except (ReplicateConfigurationError, TMDBConfigurationError) as error:
+    except (GeminiConfigurationError, TMDBConfigurationError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
-    except (ReplicateAPIError, TMDBAPIError, MovieRecommenderOutputError) as error:
+    except (GeminiAPIError, TMDBAPIError, MovieRecommenderOutputError) as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
 
 
@@ -334,9 +332,9 @@ def start_recommendation_job(
                 return existing
         genre_names, reference_works, possible_types = validate_request(payload, request)
         # Validate credentials before returning a job ID.
-        ReplicateClient.from_environment(model=MINI_MODEL)
+        GeminiClient.from_environment()
         TMDBClient.from_environment()
-    except (ReplicateConfigurationError, TMDBConfigurationError) as error:
+    except (GeminiConfigurationError, TMDBConfigurationError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     except TMDBAPIError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error

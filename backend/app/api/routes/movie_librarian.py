@@ -10,12 +10,10 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request
 from pydantic import BaseModel, Field
 
 from app.agents.movie_librarian import MovieLibrarian
-from app.clients.replicate import (
-    MINI_MODEL,
-    NANO_MODEL,
-    ReplicateAPIError,
-    ReplicateConfigurationError,
-    ReplicateClient,
+from app.clients.gemini import (
+    GeminiAPIError,
+    GeminiConfigurationError,
+    GeminiClient,
 )
 from app.clients.tmdb import TMDBAPIError, TMDBClient, TMDBConfigurationError
 from app.schemas.movie_research import (
@@ -203,12 +201,12 @@ def estimate_movie_dna(tmdb_id: Annotated[int, Path(gt=0)], request: Request):
     try:
         return build_movie_dna_service(request).estimate(
             movie,
-            create_brain=lambda: ReplicateClient.from_environment(model=MINI_MODEL),
+            create_brain=GeminiClient.from_environment,
             create_tmdb=TMDBClient.from_environment,
         )
-    except (ReplicateConfigurationError, TMDBConfigurationError) as error:
+    except (GeminiConfigurationError, TMDBConfigurationError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
-    except (ReplicateAPIError, TMDBAPIError, MovieDNAError) as error:
+    except (GeminiAPIError, TMDBAPIError, MovieDNAError) as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
 
 
@@ -220,12 +218,12 @@ def estimate_movie_dna(tmdb_id: Annotated[int, Path(gt=0)], request: Request):
 def research_movies(payload: MovieResearchRequest, request: Request):
     try:
         librarian = MovieLibrarian(
-            brain=ReplicateClient.from_environment(model=NANO_MODEL),
+            brain=GeminiClient.from_environment(),
             tmdb=TMDBClient.from_environment(),
             repository=request.app.state.movie_repository,
             mode=payload.mode,
         )
-    except (ReplicateConfigurationError, TMDBConfigurationError) as error:
+    except (GeminiConfigurationError, TMDBConfigurationError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
 
     return MovieResearchResponse(results=librarian.research_movies(payload.movies))
@@ -240,11 +238,11 @@ def research_movies(payload: MovieResearchRequest, request: Request):
 def start_library_import(payload: MovieLibraryImportRequest, request: Request):
     try:
         movie_inputs = parse_movie_list(payload.text)
-        brain = ReplicateClient.from_environment(model=NANO_MODEL)
+        brain = GeminiClient.from_environment()
         tmdb = TMDBClient.from_environment()
     except LibraryImportInputError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    except (ReplicateConfigurationError, TMDBConfigurationError) as error:
+    except (GeminiConfigurationError, TMDBConfigurationError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
 
     def run(progress, cancelled):

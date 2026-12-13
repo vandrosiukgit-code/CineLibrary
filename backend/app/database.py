@@ -44,7 +44,7 @@ class MovieDatabase:
                 version = int(migration_path.name.split("_", 1)[0])
                 if self._migration_applied(connection, version):
                     continue
-                if upgrading and version in (16, 19, 20, 21, 23, 24, 25):
+                if upgrading and version in (16, 19, 20, 21, 22, 23, 24, 25):
                     with NamedTemporaryFile(dir=self.path.parent, prefix=f"{self.path.name}.pre-{version:03d}-",
                                             suffix=".bak", delete=False) as backup:
                         backup_path = backup.name

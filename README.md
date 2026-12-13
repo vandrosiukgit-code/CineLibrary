@@ -149,8 +149,8 @@ The list endpoint supports `search`, `watched`, `inWishlist`, `availability`
 and `genre` query parameters.
 
 The recommender rebuilds an evidence-based taste profile from watched movies on
-every request, combines it with configurator answers and asks GPT-5 Mini through
-Replicate for an exact number of recommendations. Movie Librarian 1 resolves every recommendation and
+every request, combines it with configurator answers and asks Gemini for candidates.
+Movie Librarian 1 resolves the recommendations and
 builds full TMDB cards in a process-local temporary catalog. Temporary sessions
 expire after 24 hours. Promoting a recommendation imports it with
 `watched=false`, marks it as downloading, creates a download request and
@@ -166,7 +166,7 @@ is stored locally in the application database and is never returned by the API.
 
 The frontend uses recommendation jobs so it can show an ordered process log and
 request cooperative cancellation. Cancellation takes effect at the next safe
-checkpoint; an already running Replicate or TMDB HTTP request is allowed to finish.
+checkpoint. An already running Gemini or TMDB HTTP request is allowed to finish.
 
 ## Frontend
 
@@ -181,15 +181,17 @@ library filters, and editing watched, wishlist and personal rating fields.
 
 ## Movie Librarian 1
 
-Movie Librarian 1 accepts a natural-language movie list. GPT-5 Nano, accessed
-through Replicate, identifies the exact film by requesting TMDB search tools.
+Movie Librarian 1 accepts a natural-language movie list. Gemini identifies
+the exact film by requesting TMDB search tools.
 Python executes those tools, checks the local database and,
 for a new TMDB ID, builds a validated draft only from TMDB API responses. The agent
 does not write drafts directly to Movie Database.
 
-Set both API credentials in the PowerShell window before starting the backend:
+Movie Librarian 1, the recommender and Movie DNA use `gemini-3.5-flash-lite`
+through Google's Python SDK `google-genai`. Configure the Gemini key and TMDB
+token in **Внешние API** or in PowerShell before starting the backend:
 
-    $env:REPLICATE_API_TOKEN = Read-Host "Replicate API token"
+    $env:GEMINI_API_KEY = Read-Host "Google Gemini API key"
     $env:TMDB_READ_ACCESS_TOKEN = Read-Host "TMDB Read Access Token"
     cd backend
     uvicorn app.main:app --reload

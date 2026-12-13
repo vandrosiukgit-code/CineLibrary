@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from app.clients.replicate import ReplicateAPIError, ReplicateClient
+from app.clients.gemini import GeminiAPIError, GeminiClient
 from app.clients.tmdb import TMDBAPIError, TMDBClient
 from app.core.cancellation import OperationCancelled
 from app.repositories.movies import MovieRepository, tmdb_source_types
@@ -58,7 +58,7 @@ class MovieLibrarian:
 
     def __init__(
         self,
-        brain: ReplicateClient,
+        brain: GeminiClient,
         tmdb: TMDBClient,
         repository: MovieRepository,
         builder: MovieCardBuilder | None = None,
@@ -79,7 +79,7 @@ class MovieLibrarian:
                 raise OperationCancelled()
             try:
                 results.append(self.research_movie(movie_input))
-            except (ReplicateAPIError, TMDBAPIError, MovieLibrarianOutputError,
+            except (GeminiAPIError, TMDBAPIError, MovieLibrarianOutputError,
                     MovieCardBuilderError) as error:
                 if isinstance(error, TMDBAPIError):
                     logger.warning("Movie research TMDB error: status=%s", error.status_code)

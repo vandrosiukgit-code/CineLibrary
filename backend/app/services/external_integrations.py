@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Callable
 
+from app.clients.gemini import GeminiClient
 from app.clients.replicate import ReplicateClient
 from app.clients.tmdb import TMDBClient
 
@@ -30,6 +31,13 @@ class Integration:
 
 
 INTEGRATIONS = {
+    "gemini": Integration(
+        "Google Gemini", "Подбор кино, библиотекарь и Movie DNA", "API-ключ",
+        "https://aistudio.google.com/docs/get-started",
+        "https://aistudio.google.com/api-keys",
+        "inference", "gemini_api_key", "GEMINI_API_KEY",
+        lambda token: GeminiClient(token, timeout=10).check_access(),
+    ),
     "replicate": Integration(
         "Replicate", "Доступ к моделям искусственного интеллекта", "API Token",
         "https://replicate.com/docs/reference/http",

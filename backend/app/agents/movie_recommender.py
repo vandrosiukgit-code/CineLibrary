@@ -12,7 +12,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from app.agents.movie_librarian import MovieLibrarian
-from app.clients.replicate import ReplicateClient
+from app.clients.gemini import GeminiClient
 from app.clients.tmdb import TMDBAPIError, TMDBClient
 from app.core.cancellation import OperationCancelled
 from app.repositories.people import PeopleRepository
@@ -259,7 +259,7 @@ class MovieRecommender:
     def __init__(
         self,
         *,
-        brain: ReplicateClient,
+        brain: GeminiClient,
         tmdb: TMDBClient,
         librarian: MovieLibrarian,
         profile_builder: TasteProfileBuilder,

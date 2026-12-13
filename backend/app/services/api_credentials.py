@@ -5,6 +5,7 @@ from urllib.error import HTTPError
 from typing import Any
 
 from app.database import MovieDatabase
+from app.clients.gemini import GeminiAPIError
 from app.clients.replicate import ReplicateAPIError
 from app.clients.tmdb import TMDBAPIError
 from app.services.external_integrations import INTEGRATIONS, Integration
@@ -22,7 +23,7 @@ class APICredentialsService:
         with self.database.connect() as connection:
             row = connection.execute(
                 """
-                SELECT replicate_api_token, tmdb_read_access_token
+                SELECT gemini_api_key, replicate_api_token, tmdb_read_access_token
                 FROM api_credentials WHERE id = 1
                 """
             ).fetchone()
@@ -57,7 +58,7 @@ class APICredentialsService:
 
     def integrations(self) -> list[dict]:
         return [provider.public_settings(key, bool(self._token(provider)))
-                for key, provider in INTEGRATIONS.items()]
+                for key, provider in INTEGRATIONS.items() if key != "replicate"]
 
     def save_integration(self, provider: Integration, token: str) -> None:
         if not token:
@@ -81,6 +82,12 @@ class APICredentialsService:
         try:
             if not provider.check(token):
                 raise APICredentialsError("Сервис не подтвердил авторизацию")
+        except GeminiAPIError as error:
+            if error.status_code in {400, 401, 403}:
+                raise APICredentialsError("Gemini API отклонил ключ доступа") from None
+            if error.status_code == 404:
+                raise APICredentialsError("Выбранная модель Gemini недоступна для этого ключа") from None
+            raise APICredentialsError("Gemini API недоступен. Попробуйте позже.") from None
         except (ReplicateAPIError, TMDBAPIError) as error:
             cause = error.__cause__
             if isinstance(cause, HTTPError) and cause.code in {401, 403}:

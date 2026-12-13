@@ -1,13 +1,18 @@
 import io
 import json
 import os
+from contextlib import closing
 from dataclasses import replace
+from shutil import copyfile
 from urllib.error import HTTPError, URLError
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from app.clients.gemini import GeminiAPIError, GeminiClient
+from app import database as database_module
+from app.database import MovieDatabase, SQL_DIR
 from app.services.external_integrations import INTEGRATIONS
 
 
@@ -16,7 +21,7 @@ API = "/api/settings/integrations"
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
-    for key in ("REPLICATE_API_TOKEN", "TMDB_READ_ACCESS_TOKEN", "REPLICATE_MODEL", "GEMINI_THINKING_LEVEL"):
+    for key in ("GEMINI_API_KEY", "REPLICATE_API_TOKEN", "TMDB_READ_ACCESS_TOKEN"):
         monkeypatch.delenv(key, raising=False)
     with TestClient(create_app(tmp_path / "settings.db")) as test_client:
         yield test_client
@@ -25,12 +30,14 @@ def client(monkeypatch, tmp_path):
 def test_partial_updates_preserve_existing_credentials(client, monkeypatch):
     monkeypatch.setenv("TMDB_READ_ACCESS_TOKEN", "env-fixture")
     items = client.get(API).json()
-    assert [(item["id"], item["configured"]) for item in items] == [("replicate", False), ("tmdb", True)]
-    assert client.put(f"{API}/replicate", json={"token": "first-fixture"}).status_code == 204
+    assert [(item["id"], item["configured"]) for item in items] == [("gemini", False), ("tmdb", True)]
+    assert client.put(f"{API}/replicate", json={"token": "legacy-fixture"}).status_code == 204
+    assert client.put(f"{API}/gemini", json={"token": "first-fixture"}).status_code == 204
     assert os.environ["TMDB_READ_ACCESS_TOKEN"] == "env-fixture"
     assert client.put(f"{API}/tmdb", json={"token": "second-fixture"}).status_code == 204
-    assert client.put(f"{API}/replicate", json={"token": ""}).status_code == 422
-    assert os.environ["REPLICATE_API_TOKEN"] == "first-fixture"
+    assert client.put(f"{API}/gemini", json={"token": ""}).status_code == 422
+    assert os.environ["GEMINI_API_KEY"] == "first-fixture"
+    assert os.environ["REPLICATE_API_TOKEN"] == "legacy-fixture"
     assert os.environ["TMDB_READ_ACCESS_TOKEN"] == "second-fixture"
     assert all(item["configured"] for item in client.get(API).json())
     assert "fixture" not in client.get(API).text
@@ -74,6 +81,42 @@ def test_failed_check_is_safe_and_does_not_save(client, monkeypatch, error):
     assert response.status_code == 422
     assert "fixture" not in response.text
     assert not client.get(API).json()[1]["configured"]
+
+
+def test_gemini_check_handles_auth_error_without_saving(client, monkeypatch):
+    def fail(instance):
+        raise GeminiAPIError("private-fixture", status_code=403)
+
+    monkeypatch.setattr(GeminiClient, "check_access", fail)
+    response = client.post(f"{API}/gemini/check", json={"token": "draft-fixture"})
+    assert response.status_code == 422
+    assert "fixture" not in response.text
+    assert not client.get(API).json()[0]["configured"]
+
+
+def test_gemini_migration_preserves_legacy_credentials(tmp_path, monkeypatch):
+    previous_sql = tmp_path / "schema_021"
+    previous_sql.mkdir()
+    for migration in SQL_DIR.glob("[0-9][0-9][0-9]_*.sql"):
+        if int(migration.name.split("_", 1)[0]) <= 21:
+            copyfile(migration, previous_sql / migration.name)
+    database = MovieDatabase(tmp_path / "settings.db")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(database_module, "SQL_DIR", previous_sql)
+        database.initialize()
+        with closing(database.connect()) as connection, connection:
+            connection.execute(
+                "INSERT INTO api_credentials (id, replicate_api_token, tmdb_read_access_token) VALUES (1, ?, ?)",
+                ("legacy-fixture", "tmdb-fixture"),
+            )
+    database.initialize()
+    database.initialize()
+    with closing(database.connect()) as connection:
+        row = connection.execute(
+            "SELECT replicate_api_token, tmdb_read_access_token, gemini_api_key FROM api_credentials"
+        ).fetchone()
+        assert tuple(row) == ("legacy-fixture", "tmdb-fixture", "")
+    assert len(list(tmp_path.glob("settings.db.pre-022-*.bak"))) == 1
 
 
 def test_registry_drives_public_form(client, monkeypatch):

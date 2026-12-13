@@ -1133,7 +1133,7 @@ function App() {
           <div className="sidebar-label">Настройки</div>
           {([
             ['telegram', 'Telegram-бот', 'Бот и уведомления', 'M21 3 3 10l7 3 3 7 8-17ZM10 13l6-6'],
-            ['api', 'Внешние API', 'Replicate и TMDB', 'M15 3a6 6 0 0 0-5.6 8.2L3 17.6V21h3.4l1.5-1.5v-2h2v-2l2.1-2.1A6 6 0 1 0 15 3Zm2 4h.01'],
+            ['api', 'Внешние API', 'Google Gemini и TMDB', 'M15 3a6 6 0 0 0-5.6 8.2L3 17.6V21h3.4l1.5-1.5v-2h2v-2l2.1-2.1A6 6 0 1 0 15 3Zm2 4h.01'],
           ] as const).map(([kind, title, description, icon]) => (
             <button key={kind} type="button" className="nav-item settings-link" aria-haspopup="dialog"
               aria-expanded={connectionDialog === kind}

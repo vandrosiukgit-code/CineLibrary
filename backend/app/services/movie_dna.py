@@ -12,7 +12,7 @@ from unicodedata import normalize
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.clients.replicate import ReplicateClient
+from app.clients.gemini import GeminiClient
 from app.clients.tmdb import TMDBClient
 from app.database import MovieDatabase
 from app.repositories.movie_dna import MovieDNARepository
@@ -128,7 +128,7 @@ class MovieDNAService:
         self,
         movie: dict[str, Any],
         *,
-        create_brain: Callable[[], ReplicateClient],
+        create_brain: Callable[[], GeminiClient],
         create_tmdb: Callable[[], TMDBClient],
     ) -> dict[str, Any]:
         tmdb_id = movie["tmdb_id"]
@@ -168,7 +168,7 @@ class MovieDNAService:
 
     @staticmethod
     def _select_analogs(
-        movie: dict[str, Any], brain: ReplicateClient
+        movie: dict[str, Any], brain: GeminiClient
     ) -> tuple[AnalogSelection, bool]:
         output = brain.generate_text(
             ANALOGS_PROMPT,

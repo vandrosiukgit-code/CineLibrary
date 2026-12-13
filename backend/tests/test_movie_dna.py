@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.api.routes import movie_librarian
-from app.clients.replicate import ReplicateAPIError, ReplicateConfigurationError
+from app.clients.gemini import GeminiAPIError, GeminiConfigurationError
 from app.main import create_app
 from app.repositories.movie_dna import MovieDNARepository
 from app.repositories.movielens import MovieLensIndex
@@ -67,7 +67,7 @@ def movie_dna(tmp_path, monkeypatch):
     }
     tmdb.search_movie.side_effect = lambda title, year: search[title]
     make_brain = Mock(return_value=brain)
-    monkeypatch.setattr(movie_librarian.ReplicateClient, "from_environment", make_brain)
+    monkeypatch.setattr(movie_librarian.GeminiClient, "from_environment", make_brain)
     monkeypatch.setattr(movie_librarian.TMDBClient, "from_environment", lambda: tmdb)
     with TestClient(create_app(tmp_path / "catalog.db", seed_path=SEED)) as client:
         yield client, brain, tmdb, make_brain, index
@@ -106,7 +106,7 @@ def test_estimate_uses_confirmed_originals_and_reweights_missing_tags(movie_dna)
     assert client.post(f"{BASE}/{TARGET}/estimate").json() == result
     assert client.get("/api/movies/1").json() == card_before
     brain.generate_text.assert_called_once()
-    make_brain.assert_called_once_with(model="openai/gpt-5-mini")
+    make_brain.assert_called_once_with()
     assert brain.generate_text.call_args.kwargs == {
         "max_output_tokens": 4096,
     }
@@ -130,8 +130,7 @@ def test_recommendation_sends_original_and_cached_dna_to_model(movie_dna, monkey
     assert client.post(f"{BASE}/{TARGET}/estimate").json()["source"] == "estimated"
     make_brain.reset_mock()
     librarian_brain = Mock()
-    brains = {"openai/gpt-5-mini": brain, "openai/gpt-5-nano": librarian_brain}
-    make_brain.side_effect = lambda *, model: brains[model]
+    make_brain.side_effect = [brain, librarian_brain, brain, librarian_brain]
     brain.reset_mock()
     tmdb.reset_mock()
     reason = "Ироничная история с выразительной атмосферой подходит под запрос на комедию."
@@ -177,8 +176,8 @@ def test_recommendation_sends_original_and_cached_dna_to_model(movie_dna, monkey
 
     assert response.status_code == 200, response.text
     assert make_brain.call_args_list == [
-        call(model="openai/gpt-5-mini"),
-        call(model="openai/gpt-5-nano"),
+        call(),
+        call(),
     ]
     brain.generate_json.assert_called_once()
     brain.generate_text.assert_not_called()
@@ -784,12 +783,12 @@ def test_recommendation_job_keys_reuse_requests_and_allow_explicit_retry(movie_d
     finally:
         release.set()
     assert wait_recommendation_job(client, first.json())["status"] == "completed"
-    make_brain.side_effect = ReplicateConfigurationError("Клиент временно недоступен")
+    make_brain.side_effect = GeminiConfigurationError("Клиент временно недоступен")
     assert client.post(path, json=payload, headers=headers).json()["jobId"] == first.json()["jobId"]
     make_brain.side_effect = None
     brain.generate_json.assert_called_once()
 
-    brain.generate_json.side_effect = ReplicateAPIError("Ошибка тестовой модели")
+    brain.generate_json.side_effect = GeminiAPIError("Ошибка тестовой модели")
     failed_headers = {"Idempotency-Key": "attempt-2"}
     failed = client.post(path, json=payload, headers=failed_headers)
     assert wait_recommendation_job(client, failed.json())["status"] == "failed"
@@ -833,9 +832,9 @@ def test_structured_job_keeps_valid_candidates_from_partially_invalid_model_resp
     job = wait_recommendation_job(client, started.json())
     assert job["status"] == "completed", job
     assert make_brain.call_args_list == [
-        call(model="openai/gpt-5-mini"),
-        call(model="openai/gpt-5-mini"),
-        call(model="openai/gpt-5-nano"),
+        call(),
+        call(),
+        call(),
     ]
     result = job["result"]
     assert [movie["tmdbId"] for movie in result["movies"]] == [438631]

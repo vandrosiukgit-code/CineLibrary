@@ -6,7 +6,7 @@ from time import monotonic, sleep
 from fastapi.testclient import TestClient
 import pytest
 
-from app.clients.replicate import ReplicateClient
+from app.clients.gemini import GeminiClient
 from app.clients.tmdb import TMDBClient
 from app.core.cancellation import OperationCancelled
 from app.database import MovieDatabase, SQL_DIR
@@ -555,7 +555,7 @@ def test_optical_sync_is_repeatable_and_preserves_history(tmp_path, monkeypatch,
         pytest.fail("Синхронизация вызвала внешний API")
 
     monkeypatch.setattr(TMDBClient, "from_environment", unexpected_call)
-    monkeypatch.setattr(ReplicateClient, "from_environment", unexpected_call)
+    monkeypatch.setattr(GeminiClient, "from_environment", unexpected_call)
     with TestClient(create_app(tmp_path / "test.db", seed_path=seed)) as client:
         db = client.app.state.movie_repository.database
         with closing(db.connect()) as connection, connection:

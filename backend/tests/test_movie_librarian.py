@@ -415,10 +415,10 @@ def test_batch_failure_does_not_stop_other_movies():
     assert results[1].status == "draft_ready"
 
 
-def test_research_endpoint_uses_nano_and_tmdb_tools(monkeypatch, tmp_path):
+def test_research_endpoint_uses_gemini_and_tmdb_tools(monkeypatch, tmp_path):
     make_brain = Mock(return_value=FakeBrain())
     monkeypatch.setattr(
-        "app.api.routes.movie_librarian.ReplicateClient.from_environment",
+        "app.api.routes.movie_librarian.GeminiClient.from_environment",
         make_brain,
     )
     monkeypatch.setattr(
@@ -433,7 +433,7 @@ def test_research_endpoint_uses_nano_and_tmdb_tools(monkeypatch, tmp_path):
             json={"movies": ["Drive My Car"]},
         )
         assert response.status_code == 200
-        make_brain.assert_called_once_with(model="openai/gpt-5-nano")
+        make_brain.assert_called_once_with()
         result = response.json()["results"][0]
         assert result["status"] == "draft_ready"
         assert result["movie"]["originalTitle"] == "ドライブ・マイ・カー"
@@ -456,9 +456,9 @@ def test_research_endpoint_uses_nano_and_tmdb_tools(monkeypatch, tmp_path):
         assert len(client.get("/api/movies").json()) == 1
 
 
-def test_library_import_job_uses_nano(monkeypatch, tmp_path):
+def test_library_import_job_uses_gemini(monkeypatch, tmp_path):
     make_brain = Mock(return_value=FakeBrain())
-    monkeypatch.setattr("app.api.routes.movie_librarian.ReplicateClient.from_environment", make_brain)
+    monkeypatch.setattr("app.api.routes.movie_librarian.GeminiClient.from_environment", make_brain)
     monkeypatch.setattr("app.api.routes.movie_librarian.TMDBClient.from_environment", FakeTMDB)
     with TestClient(create_app(tmp_path / "catalog.db")) as client:
         start_job = Mock(return_value={"jobId": "test-job", "status": "pending", "logs": []})
@@ -467,7 +467,7 @@ def test_library_import_job_uses_nano(monkeypatch, tmp_path):
             "/api/agents/movie-librarian-1/library-import/jobs", json={"text": "Drive My Car"},
         )
         assert response.status_code == 202, response.text
-        make_brain.assert_called_once_with(model="openai/gpt-5-nano")
+        make_brain.assert_called_once_with()
         start_job.assert_called_once()
 
 
@@ -490,7 +490,7 @@ def test_file_discovery_then_explicit_add_preserves_identity_and_watch_history(t
 
 
 def test_research_endpoint_requires_both_api_credentials(monkeypatch, tmp_path):
-    monkeypatch.delenv("REPLICATE_API_TOKEN", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("TMDB_READ_ACCESS_TOKEN", raising=False)
     app = create_app(tmp_path / "movies-test.db")
 
@@ -501,4 +501,4 @@ def test_research_endpoint_requires_both_api_credentials(monkeypatch, tmp_path):
         )
 
     assert response.status_code == 503
-    assert response.json()["detail"] == "REPLICATE_API_TOKEN is not configured"
+    assert response.json()["detail"] == "GEMINI_API_KEY is not configured"
