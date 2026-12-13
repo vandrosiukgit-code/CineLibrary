@@ -6,7 +6,6 @@ from pydantic import TypeAdapter, ValidationError
 
 from app.agents.movie_recommender import (
     MovieRecommender,
-    MovieRecommenderOutputError,
 )
 from app.api.routes.movie_recommender import normalize_configurator_payload
 from app.repositories.recommendation_sessions import RecommendationSessionStore
@@ -495,7 +494,7 @@ def test_avoid_reference_lowers_score_without_a_wish_score():
     assert "95" not in explanation
 
 
-def test_recommender_rejects_wrong_number_of_movies():
+def test_legacy_recommender_keeps_short_response():
     recommender = MovieRecommender(
         brain=FakeBrain(
             [{
@@ -504,14 +503,15 @@ def test_recommender_rejects_wrong_number_of_movies():
             }]
         ),
         tmdb=FakeTMDB(),
-        librarian=FakeLibrarian(),
+        librarian=FakeLibrarian({"Только один (2020)": 2}),
         profile_builder=FakeProfileBuilder(),
         people_repository=FakePeopleRepository(),
         sessions=RecommendationSessionStore(),
     )
 
-    with pytest.raises(MovieRecommenderOutputError, match="expected 2"):
-        recommender.recommend(recommendation_request(count=2))
+    response = recommender.recommend(recommendation_request(count=2))
+    assert [item.tmdb_id for item in response.movies] == [2]
+    assert response.shortfall_reasons == ["Модель предложила меньше вариантов — 1"]
 
 
 @pytest.mark.parametrize("reason", [{}, {"reason": "  "}, {"reason": "а" * 241}])

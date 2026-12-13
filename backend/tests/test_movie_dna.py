@@ -16,6 +16,7 @@ from app.repositories.movielens import MovieLensIndex
 from app.schemas.movie_research import MovieIdentification, MovieLibrarianResult
 from app.schemas.recommendations import StructuredRecommendationRequest
 from app.services import movie_dna as movie_dna_service
+from app.services.movie_card_builder import MovieCardBuilderError
 from app.services.movie_dna import MovieDNAService
 from app.services.recommendation_scoring import strict_rejection, tmdb_genre_ids
 
@@ -260,8 +261,10 @@ def test_recommendation_profiles_are_independent(movie_dna, monkeypatch, persona
     tmdb.get_movie_candidate.assert_not_called()
     brain.generate_json.assert_called_once()
     _, payload = brain.generate_json.call_args.args
-    profile = payload["tasteProfile"]
-    assert response.json()["tasteProfile"] == profile
+    profile = response.json()["tasteProfile"]
+    exclusions = payload["tasteProfile"]["doNotRecommend"]
+    assert {movie["tmdbId"] for movie in exclusions} == {TARGET, ORIGINAL, 157336}
+    assert payload["tasteProfile"] == {**profile, "doNotRecommend": exclusions}
     assert ("movieEvidence" in profile) is personal
     assert ("movieDNASignals" in profile) is dna
     if personal:
@@ -291,7 +294,7 @@ def test_recommendation_profiles_are_independent(movie_dna, monkeypatch, persona
     assert response.json()["shortfallReasons"] == ["Уже просмотрено — 1"]
     _, structured = brain.generate_json.call_args.args
     assert {key: value for key, value in structured["tasteProfile"].items() if key != "generatedAt"} == {
-        key: value for key, value in profile.items() if key != "generatedAt"
+        key: value for key, value in payload["tasteProfile"].items() if key != "generatedAt"
     }
     assert structured["requestMovieDNA"]["seek"] == [{"feature": "mood", "weight": 0.9}]
 
@@ -541,7 +544,7 @@ def test_structured_recommendation_applies_repeat_option_in_both_routes(movie_dn
     }
     tmdb.get_movie_bundle.side_effect = lambda tmdb_id: {"english": metadata[tmdb_id], "localized": metadata[tmdb_id]}
     payload = {
-        "wish": " Фантастика ", "limit": 2, "useLibraryDnaProfile": False,
+        "wish": " Фантастика ", "limit": 2, "useLibraryDnaProfile": False, "usePersonalPreferences": False,
         "references": [{"mediaType": "movie", "tmdbId": ORIGINAL, "relation": "similar", "note": "Атмосфера"}],
         "genres": {"required": [18], "preferred": [878]},
         "constraints": {"category": "movie", "yearFrom": 1888, "yearTo": 2200,
@@ -553,6 +556,7 @@ def test_structured_recommendation_applies_repeat_option_in_both_routes(movie_dn
     assert [movie["tmdbId"] for movie in response.json()["movies"]] == [438631]
     assert response.json()["shortfallReasons"] == ["Уже просмотрено — 1"]
     _, sent = brain.generate_json.call_args.args
+    assert {movie["tmdbId"] for movie in sent["tasteProfile"]["doNotRecommend"]} == {TARGET, ORIGINAL, 157336}
     assert sent["currentRequest"]["genres"] == {"required": [18], "preferred": [878], "excluded": []}
     assert sent["currentRequest"]["constraints"]["minTmdbRating"] == 0
     assert sent["currentRequest"]["wish"] == "Фантастика"
@@ -620,7 +624,7 @@ def test_configurator_job_applies_catalog_scope_independently_of_model(movie_dna
     }
     tmdb.get_movie_bundle.side_effect = lambda tmdb_id: {"english": metadata[tmdb_id], "localized": metadata[tmdb_id]}
     request = {
-        "schemaVersion": 2, "limit": 4,
+        "schemaVersion": 2, "limit": 2,
         "emotional": {"wish": "Уют, без трагического финала, без комедий.", "intellectualLoad": 4},
         "technical": {"searchScope": "library", "usePersonalPreferences": True, "useLibraryDnaProfile": False},
         "acknowledgedTextExclusions": [{"source": "wish", "text": "без трагического финала"}],
@@ -754,6 +758,58 @@ def test_structured_recommendation_ranks_verified_movies_and_series_and_reports_
     assert job["status"] == "completed", job
     assert [item["mediaType"] for item in job["result"]["movies"]] == ["tv"]
     assert brain.generate_json.call_args.args[1]["allowedMediaTypes"] == ["tv"]
+
+
+@pytest.mark.parametrize(("fail_winner", "limit"), [(False, 2), (True, 2), (True, 3)])
+def test_structured_finishes_selection_before_enriching_in_rank_order(movie_dna, monkeypatch, fail_winner, limit):
+    client, brain, tmdb, _, _ = movie_dna
+    mock_recommendation_dictionaries(tmdb)
+    suggestions = [("First", 9101, 60), ("Winner", 9102, 95), ("Excluded", 9103, 99), ("Reserve", 9104, 50)]
+    brain.generate_json.return_value = {"movies": [
+        {"mediaType": "movie", "title": title, "releaseYear": 2021, "relevance": score,
+         "reason": "Подходит под тему запроса."} for title, _, score in suggestions
+    ]}
+    events = []
+    by_title = {title: tmdb_id for title, tmdb_id, _ in suggestions}
+
+    def search(title, year, *, language):
+        events.append(("search", by_title[title]))
+        return [{"tmdbId": by_title[title], "title": title, "originalTitle": title, "releaseYear": year}]
+
+    def bundle(tmdb_id):
+        title = next(title for title, key, _ in suggestions if key == tmdb_id)
+        data = recommendation_metadata(title, 2021, tmdb_id, genres=(27,) if tmdb_id == 9103 else (18,))
+        return {"english": data, "localized": data}
+
+    original = movie_librarian.MovieLibrarian.prepare_identified_movie
+
+    def prepare(librarian, identification, *, bundle):
+        events.append(("enrich", identification.tmdb_id))
+        if fail_winner and identification.tmdb_id == 9102:
+            raise MovieCardBuilderError("test")
+        return original(librarian, identification, bundle=bundle)
+
+    tmdb.search_movie.side_effect = search
+    tmdb.get_movie_bundle.side_effect = bundle
+    monkeypatch.setattr(movie_librarian.MovieLibrarian, "prepare_identified_movie", prepare)
+    response = client.post(f"{RECOMMENDER}/recommend", json={
+        "wish": "Драма", "limit": limit, "genres": {"excluded": [27]},
+        "usePersonalPreferences": False, "useLibraryDnaProfile": False,
+    })
+    assert response.status_code == 200, response.text
+    expected_events = [("search", key) for _, key, _ in suggestions] + [("enrich", 9102), ("enrich", 9101)]
+    if fail_winner:
+        expected_events.append(("enrich", 9104))
+    assert events == expected_events
+    assert [movie["tmdbId"] for movie in response.json()["movies"]] == (
+        [9101, 9104] if fail_winner else [9102, 9101]
+    )
+    if limit == 3:
+        assert "Не удалось собрать полную карточку фильма — 1" in response.json()["shortfallReasons"]
+    else:
+        assert response.json()["shortfallReasons"] == []
+    assert brain.generate_json.call_args.args[1]["requestedCount"] == 2 * limit
+    brain.generate_json.assert_called_once()
 
 
 def test_recommendation_job_keys_reuse_requests_and_allow_explicit_retry(movie_dna):
