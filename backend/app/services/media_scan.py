@@ -42,7 +42,7 @@ def copy_cl_id(name: str, kind: str) -> str | None:
         if (kind == "iso" and suffix != ".iso") or (kind == "video" and suffix not in VIDEO_EXTENSIONS):
             return None
         base = Path(base).stem
-    elif kind not in {"dvd", "bluray"}:
+    elif kind not in {"dvd", "bluray", "folder"}:
         return None
     match = COPY_NAME.fullmatch(base)
     if match and all(part == part.strip(" .") for part in match.groups()[:2]):
@@ -99,17 +99,23 @@ def scan_media(
             except OSError as error:
                 result.errors[str(path)] = str(error)
 
-    def optical_status(directory: Path, kind: str) -> Literal["available", "downloading", "unknown"]:
-        errors_before = len(result.errors)
+    def directory_files(
+        directory: Path, *, optical: bool, children: list[tuple[Path, int]] | None = None,
+    ) -> Iterator[Path]:
+        children = list(visible(directory, optical=optical)) if children is None else children
         stack = [directory]
-        files = set()
         while stack:
             current = stack.pop()
-            for path, mode in visible(current, optical=True):
+            for path, mode in children if current == directory else visible(current, optical=optical):
                 if stat.S_ISDIR(mode):
                     stack.append(path)
                 elif stat.S_ISREG(mode):
-                    files.add(path.relative_to(directory).as_posix().casefold())
+                    yield path
+
+    def optical_status(directory: Path, kind: str) -> Literal["available", "downloading", "unknown"]:
+        errors_before = len(result.errors)
+        files = {path.relative_to(directory).as_posix().casefold()
+                 for path in directory_files(directory, optical=True)}
         if len(result.errors) != errors_before:
             return "unknown"
         if any(name.endswith(DOWNLOAD_SUFFIX) for name in files):
@@ -140,11 +146,34 @@ def scan_media(
         statuses = [optical_status(disc, "dvd") for disc in discs]
         if any(Path(path).is_relative_to(directory) for path in result.errors):
             status = "unknown"
-        elif "downloading" in statuses:
+        elif "downloading" in statuses or any(
+            path.name.casefold().endswith(DOWNLOAD_SUFFIX)
+            for path in directory_files(directory, optical=False, children=children)
+        ):
             status = "downloading"
         else:
             status = "available" if all(status == "available" for status in statuses) else "unknown"
         add(directory, "dvd", status)
+        return True
+
+    def scan_named_folder(directory: Path, children: list[tuple[Path, int]]) -> bool:
+        if not copy_cl_id(directory.name, "folder"):
+            return False
+        dvd_indexes, dvd_streams = set(), set()
+        downloading = False
+        for path in directory_files(directory, optical=False, children=children):
+            name = path.name.casefold()
+            downloading |= name.endswith(DOWNLOAD_SUFFIX)
+            if name == "video_ts.ifo":
+                dvd_indexes.add(path.parent)
+            elif name.endswith(".vob"):
+                dvd_streams.add(path.parent)
+        if dvd_indexes & dvd_streams:
+            add(directory, "dvd", "downloading" if downloading else "available")
+        elif downloading:
+            add(directory, "folder", "downloading")
+        else:
+            return False
         return True
 
     stack = [root]
@@ -158,6 +187,8 @@ def scan_media(
             add(directory, kind, optical_status(directory, kind))
             continue
         if scan_dvd_set(directory, children):
+            continue
+        if scan_named_folder(directory, children):
             continue
         for path, mode in children:
             checkpoint()

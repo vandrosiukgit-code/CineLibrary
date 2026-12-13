@@ -79,7 +79,7 @@ def sync_media(
             checkpoint()
             path = Path(row["file_path"])
             if path not in observed_paths and (not path.is_relative_to(root) or any(
-                path.is_relative_to(skip) or (row["file_format"] in {"dvd", "bluray"} and skip.is_relative_to(path))
+                path.is_relative_to(skip) or (row["file_format"] in {"dvd", "bluray", "folder"} and skip.is_relative_to(path))
                 for skip in excluded_paths
             )):
                 if row["observation"] == "copy":

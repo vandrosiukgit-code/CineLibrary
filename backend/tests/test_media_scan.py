@@ -61,6 +61,33 @@ def test_qb_suffix_marks_copy_as_downloading_until_next_scan(tmp_path):
     assert [copy.status for copy in scan_media(tmp_path).copies] == ["available"] * 4
 
 
+def test_named_folder_tracks_arbitrary_partial_files_without_assuming_completion(tmp_path):
+    name = "Париж, я люблю тебя - Paris, je t'aime (2006) [CL-000193]"
+    folder = tmp_path / name
+    partial = touch(folder, "any/depth/data.bin.!QB")
+    copy, = scan_media(tmp_path).copies
+    assert (copy.path, copy.kind, copy.status, copy.cl_id) == (
+        str(folder.resolve()), "folder", "downloading", "CL-000193",
+    )
+    assert scan_media(tmp_path, excluded=(Path(name) / "any",)).copies == []
+    partial.rename(partial.with_suffix(""))
+    assert scan_media(tmp_path).copies == []
+
+
+@pytest.mark.parametrize("subfolder", ["", "extras/arbitrary/disc"])
+def test_named_folder_recognizes_unwrapped_dvd_at_any_depth(tmp_path, subfolder):
+    folder = tmp_path / "Париж, я люблю тебя - Paris, je t'aime (2006) [CL-000193]"
+    touch(folder / subfolder, "VIDEO_TS.IFO")
+    stream = touch(folder / subfolder, "VTS_01_1.VOB.!qb")
+    copy, = scan_media(tmp_path).copies
+    assert (copy.path, copy.status) == (str(folder.resolve()), "downloading")
+    stream.rename(stream.with_suffix(""))
+    copy, = scan_media(tmp_path).copies
+    assert (copy.path, copy.kind, copy.status, copy.cl_id) == (
+        str(folder.resolve()), "dvd", "available", "CL-000193",
+    )
+
+
 def test_generated_name_round_trips_and_optical_folder_counts_once(tmp_path):
     name = build_movie_file_name(1234567, 'Фильм: /тест. ', '', 2017)
     assert name == "Фильм тест - Фильм тест (2017) [CL-1234567]"
