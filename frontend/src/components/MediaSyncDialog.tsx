@@ -99,13 +99,18 @@ export default function MediaSyncDialog({ onCatalogRefresh, onSelectStatus }: Pr
     setMediaStopping(false)
     setSummary(null)
     setShowCopies(false)
+    let filesSaved = existing?.progress.phase === 'metadata'
     try {
       const result = await runMediaSync((job) => {
+        if (job.progress.phase === 'metadata') filesSaved = true
         setMediaJob(job)
         if (job.items.length) setMediaItems((items) => items.concat(job.items))
       }, existing)
       if (!result) {
-        setMediaSyncMessage('Синхронизация остановлена.')
+        setMediaSyncMessage(filesSaved
+          ? 'Заполнение карточек остановлено. Статусы файлов сохранены.'
+          : 'Синхронизация остановлена.')
+        if (filesSaved) onCatalogRefresh()
       } else if (Object.keys(result.errors).length) {
         setMediaSyncMessage(`Не удалось проверить папки: ${Object.keys(result.errors).join(', ')}.`)
       } else {
@@ -251,6 +256,12 @@ export default function MediaSyncDialog({ onCatalogRefresh, onSelectStatus }: Pr
 }
 
 const summaryStatuses: MediaSyncStatus[] = ['available', 'downloading']
+const metadataLabels = {
+  updated: 'Дополнено',
+  incomplete: 'Остались неполными',
+  failed: 'Ошибка сверки с TMDB',
+  deferred: 'Отложено',
+} as const
 
 function SyncSummary({ summary, showCopies, onShowCopies, onSelect, onDone }: {
   summary: MediaSyncSummary
@@ -273,6 +284,9 @@ function SyncSummary({ summary, showCopies, onShowCopies, onSelect, onDone }: {
     </div>
   </>
 
+  const metadata = summary.metadata
+  const metadataRows = metadata ? (Object.keys(metadataLabels) as Array<keyof typeof metadataLabels>)
+    .filter(key => metadata[key] > 0) : []
   return <>
     {summary.limited && <p>Для копий вне проверенных папок сохранён прежний статус.</p>}
     <div className="media-summary-grid">
@@ -287,6 +301,14 @@ function SyncSummary({ summary, showCopies, onShowCopies, onSelect, onDone }: {
         <small>Копии</small>
       </button>
     </div>
+    {metadata && metadataRows.length > 0 && (
+      <section className="media-sync-section media-metadata-summary" aria-labelledby="media-metadata-title">
+        <h3 id="media-metadata-title">Заполнение карточек из TMDB</h3>
+        <dl>
+          {metadataRows.map(key => <div key={key}><dt>{metadataLabels[key]}</dt><dd>{metadata[key]}</dd></div>)}
+        </dl>
+      </section>
+    )}
     <div className="configurator-actions">
       <button type="button" className="configurator-primary" onClick={onDone}>Готово</button>
     </div>

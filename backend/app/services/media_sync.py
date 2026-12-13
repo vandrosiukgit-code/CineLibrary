@@ -4,8 +4,10 @@ from pathlib import Path
 from threading import Lock
 
 from app.core.cancellation import OperationCancelled
+from app.clients.tmdb import TMDBClient
 from app.repositories.movies import MOVIE_AVAILABILITY_SQL, MovieRepository
 from app.services.media_scan import MediaCopy, scan_media
+from app.services.media_sync_metadata import fill_sync_metadata
 
 
 sync_lock = Lock()
@@ -20,6 +22,7 @@ def read_media_sync_settings(movies: MovieRepository) -> dict:
 def sync_media(
     movies: MovieRepository, root: Path, excluded: tuple[Path, ...],
     *, progress: Callable[[str | dict], None] | None = None, cancelled: Callable[[], bool] = lambda: False,
+    metadata_client: Callable[[], TMDBClient] | None = None,
 ) -> dict:
     report = progress or (lambda _: None)
 
@@ -123,6 +126,13 @@ def sync_media(
     if limited:
         report("Для копий вне проверенной области сохранено последнее подтверждённое состояние.")
 
+    summary = {"counts": counts, "uncatalogued": uncatalogued, "limited": limited}
+    ready_ids = {movie_id for copy, movie_id in matched if copy.status == "available"}
+    if metadata_client is not None and ready_ids:
+        report({"phase": "metadata", "processed": len(scan.copies), "limited": limited})
+        checkpoint()
+        metadata = fill_sync_metadata(movies, ready_ids, metadata_client, report, checkpoint)
+        if any(metadata.values()):
+            summary["metadata"] = metadata
     report({"phase": "done", "processed": len(scan.copies), "limited": limited})
-    return {"matched": len(matched), "pending": pending, "errors": {},
-            "summary": {"counts": counts, "uncatalogued": uncatalogued, "limited": limited}}
+    return {"matched": len(matched), "pending": pending, "errors": {}, "summary": summary}

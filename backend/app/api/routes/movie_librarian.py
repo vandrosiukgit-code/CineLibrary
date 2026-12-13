@@ -121,7 +121,7 @@ def run_media_sync(request: Request):
     settings = _reserve_media_sync(request)
     try:
         return sync_media(request.app.state.movie_repository, LocalPath(settings["root"]),
-                          tuple(map(LocalPath, settings["excluded"])))
+                          tuple(map(LocalPath, settings["excluded"])), metadata_client=TMDBClient.from_environment)
     except (OSError, ValueError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     finally:
@@ -135,7 +135,8 @@ def start_media_sync_job(request: Request):
     def run(progress, cancelled):
         try:
             result = sync_media(request.app.state.movie_repository, LocalPath(settings["root"]),
-                                tuple(map(LocalPath, settings["excluded"])), progress=progress, cancelled=cancelled)
+                                tuple(map(LocalPath, settings["excluded"])), progress=progress, cancelled=cancelled,
+                                metadata_client=TMDBClient.from_environment)
             if result["errors"]:
                 path, reason = next(iter(result["errors"].items()))
                 raise RuntimeError(f"Проверка неполная. {path} — {reason}")

@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.clients.gemini import GeminiClient
-from app.clients.tmdb import TMDBClient
+from app.clients.tmdb import TMDBAPIError, TMDBClient
 from app.core.cancellation import OperationCancelled
 from app.database import MovieDatabase, SQL_DIR
 from app.main import create_app
@@ -175,6 +175,152 @@ def wait_job(client, url):
             return job
         sleep(0.01)
     pytest.fail("Проверка не завершилась")
+
+
+def sync_metadata_fixture(client, root):
+    touch(root, "Из машины - Ex Machina (2014) [CL-000004].mkv")
+    client.put(SYNC_ROUTE + "/settings", json={"root": str(root)}).raise_for_status()
+    db = client.app.state.movie_repository.database
+    with closing(db.connect()) as connection, connection:
+        connection.execute("UPDATE movies SET overview = '' WHERE id = 4")
+        connection.execute("DELETE FROM movie_genres WHERE movie_id = 4")
+        connection.execute("DELETE FROM movie_credits WHERE movie_id = 4 AND credit_type = 'actor'")
+    return db
+
+
+def sync_metadata_bundle(tmdb_id=264660):
+    localized = {
+        "id": tmdb_id, "title": "Из машины", "original_title": "Ex Machina",
+        "release_date": "2014-12-16", "overview": "Описание из TMDB.",
+        "genres": [{"id": 878, "name": "фантастика"}],
+        "credits": {"crew": [{"job": "Director", "name": "Не заменять"}],
+                    "cast": [{"name": "Алисия Викандер", "order": 0}]},
+    }
+    return {"localized": localized, "english": {**localized, "genres": [{"id": 878, "name": "Science Fiction"}]}}
+
+
+def sync_personal_rows(db):
+    with closing(db.connect()) as connection:
+        return [[tuple(row) for row in connection.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+                for table in ("movie_user_data", "movie_tags")]
+
+
+def test_sync_enriches_only_missing_fields_and_skips_complete_card_on_repeat(tmp_path, monkeypatch):
+    seed = Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql"
+    calls = []
+
+    class FakeTMDB:
+        def get_movie_bundle(self, tmdb_id):
+            calls.append(tmdb_id)
+            # Another catalog writer fills the overview after the sync reads the candidate.
+            with closing(db.connect()) as connection, connection:
+                connection.execute("UPDATE movies SET overview = 'Другое сохранённое описание' WHERE id = 4")
+            return sync_metadata_bundle(tmdb_id)
+
+    monkeypatch.setattr(TMDBClient, "from_environment", FakeTMDB)
+    with TestClient(create_app(tmp_path / "test.db", seed_path=seed)) as client:
+        db = sync_metadata_fixture(client, tmp_path / "films")
+        personal = sync_personal_rows(db)
+        job = client.post(SYNC_ROUTE + "/jobs").json()
+        finished = wait_job(client, f"{SYNC_ROUTE}/jobs/{job['job_id']}")
+        assert finished["status"] == "completed"
+        assert finished["result"]["summary"]["metadata"] == {
+            "updated": 1, "incomplete": 0, "failed": 0, "deferred": 0,
+        }
+        current = client.app.state.movie_repository.get_movie(4)
+        assert current["overview"] == "Другое сохранённое описание"
+        assert current["availability"] == "available"
+        assert [genre["tmdb_id"] for genre in current["genres"]] == [878]
+        assert {credit["display_name"] for credit in current["credits"]} == {"Алисия Викандер", "Алекс Гарленд"}
+        repeated = client.post(SYNC_ROUTE).json()
+        assert "metadata" not in repeated["summary"]
+        assert calls == [264660]
+        assert sync_personal_rows(db) == personal
+
+
+@pytest.mark.parametrize("mode", ["network", "identity"])
+def test_sync_keeps_disk_status_and_personal_history_when_metadata_fails(tmp_path, monkeypatch, mode):
+    class FakeTMDB:
+        def get_movie_bundle(self, tmdb_id):
+            if mode == "network":
+                raise TMDBAPIError("network down")
+            return sync_metadata_bundle(tmdb_id + 1)
+
+    monkeypatch.setattr(TMDBClient, "from_environment", FakeTMDB)
+    seed = Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql"
+    with TestClient(create_app(tmp_path / "test.db", seed_path=seed)) as client:
+        db = sync_metadata_fixture(client, tmp_path / "films")
+        personal = sync_personal_rows(db)
+        response = client.post(SYNC_ROUTE)
+        assert response.status_code == 200
+        assert response.json()["summary"]["metadata"]["failed"] == 1
+        movie = client.app.state.movie_repository.get_movie(4)
+        assert movie["availability"] == "available" and movie["overview"] == "" and movie["genres"] == []
+        assert sync_personal_rows(db) == personal
+
+
+def test_sync_reports_deferred_cards_when_tmdb_limit_is_reached(tmp_path, monkeypatch):
+    from app.services import media_sync_metadata
+
+    calls = []
+    monkeypatch.setattr(media_sync_metadata, "MAX_METADATA_LOOKUPS", 1)
+
+    class FakeTMDB:
+        def get_movie_bundle(self, tmdb_id):
+            calls.append(tmdb_id)
+            return sync_metadata_bundle(tmdb_id)
+
+    monkeypatch.setattr(TMDBClient, "from_environment", FakeTMDB)
+    seed = Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql"
+    with TestClient(create_app(tmp_path / "test.db", seed_path=seed)) as client:
+        root = tmp_path / "films"
+        db = sync_metadata_fixture(client, root)
+        touch(root, "Интерстеллар - Interstellar (2014) [CL-000005].mkv")
+        with closing(db.connect()) as connection, connection:
+            connection.execute("UPDATE movies SET overview = '' WHERE id = 5")
+        report = client.post(SYNC_ROUTE).json()
+        assert report["summary"]["metadata"] == {
+            "updated": 1, "incomplete": 0, "failed": 0, "deferred": 1,
+        }
+        assert calls == [264660]
+        assert client.app.state.movie_repository.get_movie(5)["overview"] == ""
+
+
+@pytest.mark.parametrize("phase", ["network", "write"])
+def test_sync_cancel_preserves_disk_status_and_rolls_back_pending_card(tmp_path, monkeypatch, phase):
+    event = Event()
+    root = tmp_path / "films"
+    seed = Path(__file__).parent / "fixtures" / "demo_movie_catalog.sql"
+
+    class FakeTMDB:
+        def get_movie_bundle(self, tmdb_id):
+            if phase == "network":
+                event.set()
+            return sync_metadata_bundle(tmdb_id)
+
+    if phase == "write":
+        upsert = MovieRepository._upsert_genre
+
+        def interrupt(connection, genre):
+            event.set()
+            return upsert(connection, genre)
+
+        monkeypatch.setattr(MovieRepository, "_upsert_genre", staticmethod(interrupt))
+    with TestClient(create_app(tmp_path / "test.db", seed_path=seed)) as client:
+        db = sync_metadata_fixture(client, root)
+        personal = sync_personal_rows(db)
+        movies = client.app.state.movie_repository
+        progress = []
+        with pytest.raises(OperationCancelled):
+            media_sync.sync_media(
+                movies, root, (), metadata_client=FakeTMDB, cancelled=event.is_set, progress=progress.append,
+            )
+        movie = movies.get_movie(4)
+        assert [update["phase"] for update in progress if isinstance(update, dict) and "phase" in update][-1] == "metadata"
+        assert movie["availability"] == "available"
+        assert movie["overview"] == "" and movie["genres"] == []
+        assert {credit["credit_type"] for credit in movie["credits"]} == {"director"}
+        assert sync_personal_rows(db) == personal
 
 
 @loopback_only()

@@ -9,13 +9,17 @@ interface Props {
 
 export default function MediaSyncProgress({ job, items, stopping, onStop }: Props) {
   const phase = job?.progress.phase ?? 'scanning'
-  const labels = { scanning: 'Обход папок', matching: 'Сверка с каталогом', saving: 'Сохранение', done: 'Проверка завершена' }
+  const labels = {
+    scanning: 'Обход папок', matching: 'Сверка с каталогом', saving: 'Сохранение',
+    metadata: 'Заполнение карточек из TMDB', done: 'Проверка завершена',
+  }
   return <section aria-label="Ход синхронизации" className="media-sync-section media-sync-progress">
     <label htmlFor="media-sync-progress">{labels[phase]}</label>
     <progress id="media-sync-progress"
-      max={job?.discovered || 1} value={phase === 'scanning' ? undefined : job?.progress.processed} />
+      max={job?.discovered || 1} value={phase === 'scanning' || phase === 'metadata' ? undefined : job?.progress.processed} />
     <span>{phase === 'scanning' ? `Обнаружено копий: ${job?.discovered ?? 0}`
-      : `Проверено копий: ${job?.progress.processed ?? 0} из ${job?.discovered ?? 0}`}</span>
+      : phase === 'metadata' ? 'Статусы файлов сохранены.'
+        : `Проверено копий: ${job?.progress.processed ?? 0} из ${job?.discovered ?? 0}`}</span>
     {items.length > 0 && <ol className="media-summary-list" aria-label="Найденные копии" tabIndex={0}>
       {items.map((item, i) => <li key={i}>{item.name}{item.standard ? '' : ' · Вне стандарта'}</li>)}
     </ol>}

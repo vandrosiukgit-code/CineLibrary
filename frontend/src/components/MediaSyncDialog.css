@@ -335,6 +335,25 @@
   font-size: 14px;
 }
 
+.media-metadata-summary dl {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  font-size: 14px;
+}
+
+.media-metadata-summary dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+}
+
+.media-metadata-summary dd {
+  margin: 0;
+  font-weight: 600;
+  color: var(--accent);
+}
+
 .media-summary-list {
   display: grid;
   gap: 12px;

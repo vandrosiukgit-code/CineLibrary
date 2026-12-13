@@ -42,12 +42,13 @@ export interface MediaSyncSummary {
   counts: Record<MediaSyncStatus, number>
   uncatalogued: Array<{ name: string; path: string; reason: 'unknown_id' | 'invalid_name' }>
   limited: boolean
+  metadata?: { updated: number; incomplete: number; failed: number; deferred: number }
 }
 
 export interface MediaSyncJob {
   job_id: string
   status: 'pending' | 'running' | 'stopping' | 'completed' | 'failed' | 'cancelled'
-  progress: { phase: 'scanning' | 'matching' | 'saving' | 'done'; processed: number; limited?: boolean }
+  progress: { phase: 'scanning' | 'matching' | 'saving' | 'metadata' | 'done'; processed: number; limited?: boolean }
   discovered: number
   items: Array<{ name: string; standard: boolean }>
   result: { matched: number; pending: string[]; errors: Record<string, string>; summary: MediaSyncSummary } | null
